@@ -3,7 +3,9 @@ import shutil
 import stat
 import tempfile
 import zipfile
+import random
 
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from .DatasetManifest import DatasetManifest
 from .ImageRecord import ImageRecord
@@ -12,13 +14,24 @@ from .SplitType import SplitType
 from .TumorClass import TumorClass
 from .DatasetSplit import DatasetSplit
 
-
 class DatasetManager:
 
     def __init__(self, datasetPath: str) -> None:
         self._datasetPath: str = datasetPath
 
-    def loadDataset(self, failOnCrossSplitDuplicates: bool = False) -> DatasetManifest:
+    @staticmethod
+    @lru_cache(maxsize=16384)
+    def _cachedHash(path: Path,modifiedTime: int,changeTime: int,fileSize: int,inode: int) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    @staticmethod
+    def _computeHash(imagePath: str) -> str:
+        path = Path(imagePath).resolve()
+        info = path.stat()
+        return DatasetManager._cachedHash(path,info.st_mtime_ns,info.st_ctime_ns,info.st_size,info.st_ino)
+
+    def loadDataset(self, failOnCrossSplitDuplicates: bool = True) -> DatasetManifest:
+        DatasetManager._cachedHash.cache_clear()
         source = Path(self._datasetPath).expanduser().resolve()
         if source.is_file() and source.suffix.lower() == ".zip":
             root = self._extractZip(source)
@@ -53,7 +66,7 @@ class DatasetManager:
             seen: dict[str, tuple[SplitType, str]] = {}
             duplicates: list[str] = []
             for rec in records:
-                digest = hashlib.sha256(Path(rec.imagePath).read_bytes()).hexdigest()
+                digest = DatasetManager._computeHash(rec.imagePath)
                 if digest in seen:
                     prev_split, prev_path = seen[digest]
                     if prev_split != rec.split:
@@ -84,6 +97,8 @@ class DatasetManager:
         seen_paths: dict[Path, str] = {}
         for part_name, recs in partitions.items():
             for rec in recs:
+                if rec.split.name != part_name:
+                    raise ValueError(f"Invalid split assignment: {rec.imagePath} ")
                 resolved = Path(rec.imagePath).expanduser().resolve()
                 prev_part = seen_paths.get(resolved)
                 if prev_part is not None and prev_part != part_name:
@@ -96,7 +111,7 @@ class DatasetManager:
             seen_hashes: dict[str, tuple[str, str]] = {}
             for part_name, recs in partitions.items():
                 for rec in recs:
-                    digest = hashlib.sha256(Path(rec.imagePath).read_bytes()).hexdigest()
+                    digest = DatasetManager._computeHash(rec.imagePath)
                     prev = seen_hashes.get(digest)
                     if prev is not None and prev[0] != part_name:
                         raise ValueError(
@@ -110,8 +125,9 @@ class DatasetManager:
             for part_name, recs in partitions.items():
                 for rec in recs:
                     pid = getattr(rec, "patientId", None)
-                    if pid is None:
-                        continue
+                    if pid is None or not str(pid).strip():
+                        raise ValueError(f"Missing patient ID for: {rec.imagePath}")
+                    pid = str(pid).strip()
                     prev = seen_patients.get(str(pid))
                     if prev is not None and prev[0] != part_name:
                         raise ValueError(
@@ -129,29 +145,38 @@ class DatasetManager:
         except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
             return False
 
-    def createSplits(self, manifest: DatasetManifest, seed: int) -> "DatasetSplit":
-
+    def createSplits(self,manifest: DatasetManifest,seed: int,validationSplit: float = 0.20) -> DatasetSplit:
         if not isinstance(seed, int):
-            raise TypeError("seed must be an integer")
+            raise TypeError("Seed must be an integer.")
         records = manifest.getSamples()
         training = [
-            r for r in records
-            if r._split == SplitType.TRAINING
+            rec for rec in records
+            if rec.split == SplitType.TRAINING
         ]
 
         validation = [
-            r for r in records
-            if r._split == SplitType.VALIDATION
+            rec for rec in records
+            if rec.split == SplitType.VALIDATION
         ]
 
         testing = [
-            r for r in records
-            if r._split == SplitType.TEST
+            rec for rec in records
+            if rec.split == SplitType.TEST
         ]
 
         if len(training) + len(validation) + len(testing) != len(records):
-            raise ValueError("Manifest contains an invalid split")
-        return DatasetSplit(training, validation, testing)
+            raise ValueError("Manifest contains an invalid split.")
+        if not training:
+            raise ValueError("Training set is empty.")
+        if not testing:
+            raise ValueError("Testing set is empty.")
+        if validation:
+            raise ValueError("Explicit validation folder detected! Validation must be generated from Training.")
+        training = self._deduplicateTraining(training)
+        training, validation = self._stratifiedSplit(training,seed,validationSplit)
+        split = DatasetSplit(training,validation,testing)
+        self.verifySplitIndependence(split,checkContentHashes=True,checkPatientIds=False)
+        return split
 
     def _detectSplit(self, imagePath: Path, root: Path) -> SplitType | None:
 
@@ -233,3 +258,42 @@ class DatasetManager:
             finally:
                 if temporary.exists():
                     shutil.rmtree(temporary)
+
+    @staticmethod
+    def _deduplicateTraining(records: list[ImageRecord]) -> list[ImageRecord]:
+        seen: dict[str, ImageRecord] = {}
+        for rec in records:
+            digest = DatasetManager._computeHash(rec.imagePath)
+            if digest in seen:
+                previousRecord = seen[digest]
+                if previousRecord.label != rec.label:
+                    raise ValueError("Conflicting labels for identical images!\n")
+            else:
+                seen[digest] = rec
+        return list(seen.values())
+
+    @staticmethod
+    def _stratifiedSplit(records: list[ImageRecord],seed: int,validationSplit: float = 0.20) -> tuple[list[ImageRecord], list[ImageRecord]]:
+
+        if not 0 < validationSplit < 1:
+            raise ValueError("Validation split must be between 0 and 1.")
+        rng = random.Random(seed)
+        grouped: dict[TumorClass, list[ImageRecord]] = {
+            tumorClass: [] for tumorClass in TumorClass
+        }
+        training: list[ImageRecord] = []
+        validation: list[ImageRecord] = []
+        for rec in records:
+            grouped[rec.label].append(rec)
+        for tumorClass in TumorClass:
+            samples = grouped[tumorClass]
+            if len(samples) < 2:
+                raise ValueError(f"Not enough samples for class {tumorClass.name}.")
+            rng.shuffle(samples)
+            validationCount = round(len(samples) * validationSplit)
+            validationCount = max(1, min(validationCount, len(samples) - 1))
+            for rec in samples[:validationCount]:
+                validation.append(ImageRecord(imagePath=rec.imagePath,label=rec.label,split=SplitType.VALIDATION))
+            training.extend(samples[validationCount:])
+        return training, validation
+
