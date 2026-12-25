@@ -172,6 +172,7 @@ class Learner:
         validationDataset = self._preprocessor.buildDataset(validationSamples)
         validationDataset = validationDataset.batch(cfg.batchSize)
         validationDataset = validationDataset.prefetch(tf.data.AUTOTUNE)
+        t_compile = time.perf_counter()
         l2 = 0.0 if cfg.decoupledDecay else cfg.weightDecay
         model = CNNClassifier(
             self._modelConfig,
