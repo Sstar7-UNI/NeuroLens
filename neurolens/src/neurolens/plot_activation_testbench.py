@@ -25,6 +25,22 @@ from neurolens.data_storage.ModelConfig import ModelConfig
 from neurolens.evaluation.Testbench import ExperimentSpec, Testbench
 from neurolens.network.CNNClassifier import ActivationSpecType, CNNClassifier
 
+ALLOWED_ACTIVATIONS: tuple[str, ...] = (
+    "swish",
+    "leaky_relu",
+    "relu6",
+    "gelu",
+    "elu",
+    "vaf",
+    "prppsg",
+    "soft_clipping",
+    "trainable_swish",
+    "apl",
+    "csinelu",
+)
+
+ALLOWED_ACTIVATION_SET = set(ALLOWED_ACTIVATIONS)
+
 FAMILY_COLORS: Dict[str, str] = {
     "Baseline": "#4B5563",
     "Rectified": "#2563EB",
@@ -34,6 +50,20 @@ FAMILY_COLORS: Dict[str, str] = {
     "CustomSine": "#DC2626",
     "Combo": "#059669",
 }
+
+CURVE_PALETTE: List[str] = [
+    "#DC2626",
+    "#2563EB",
+    "#059669",
+    "#7C3AED",
+    "#D97706",
+    "#0D9488",
+    "#DB2777",
+    "#4F46E5",
+    "#65A30D",
+    "#0891B2",
+    "#4B5563",
+]
 
 TUMOR_CLASSES = ["glioma", "meningioma", "no_tumor", "pituitary"]
 TUMOR_LABELS = ["Glioma", "Meningioma", "No Tumor", "Pituitary"]
@@ -74,6 +104,60 @@ _STR_COLS = {
     "pipeline_signature",
     "config_name",
 }
+
+
+def _norm_act_name(value: object) -> str:
+    norm = str(value or "").strip().lower().replace("-", "_")
+    return "csinelu" if norm == "c_sinelu" else norm
+
+
+def _is_allowed_experiment(row: dict) -> bool:
+    conv = row.get("conv_activation")
+    head = row.get("head_activation")
+    if conv is not None and head is not None:
+        return (
+            _norm_act_name(conv) in ALLOWED_ACTIVATION_SET
+            and _norm_act_name(head) in ALLOWED_ACTIVATION_SET
+        )
+    name = row.get("experiment_name") or row.get("config_name") or row.get("activation_name")
+    if not name:
+        return False
+    parts = [_norm_act_name(p) for p in str(name).split("+") if p.strip()]
+    return bool(parts) and all(p in ALLOWED_ACTIVATION_SET for p in parts)
+
+
+def _is_unfiltered_row(row: dict) -> bool:
+    for int_col in ("crop_to_brain", "n4_bias", "foreground_zscore"):
+        val = row.get(int_col)
+        if val is not None and int(val) != 0:
+            return False
+    for str_col in ("denoise_method", "edge_filter", "contrast_method", "intensity_norm"):
+        val = row.get(str_col)
+        if val is not None and str(val).strip().lower() not in ("", "none"):
+            return False
+    return True
+
+
+def _filter_metrics_rows(rows: List[dict]) -> List[dict]:
+    return [r for r in rows if _is_allowed_experiment(r) and _is_unfiltered_row(r)]
+
+
+def _filter_epoch_rows(rows: List[dict], allowed_run_ids: set[int]) -> List[dict]:
+    return [
+        r
+        for r in rows
+        if _is_allowed_experiment(r)
+        and _is_unfiltered_row(r)
+        and (
+            not allowed_run_ids
+            or r.get("run_id") is None
+            or r.get("run_id") in allowed_run_ids
+        )
+    ]
+
+
+def _filter_stats_rows(rows: List[dict]) -> List[dict]:
+    return [r for r in rows if _is_allowed_experiment(r)]
 
 
 def _read_csv_rows(path: Path) -> List[dict]:
@@ -130,26 +214,17 @@ def _save_fig(fig: plt.Figure, out_path: Path, dpi: int) -> None:
     print(f"[SAVED] {out_path}")
 
 
-# =====================================================================
-# PART 1: STATISTICAL & BENCHMARK PLOTS (01 - 06)
-# =====================================================================
-
-
 def plot_stage1_leaderboard(
     metrics_rows: List[dict], out_dir: Path, dpi: int
 ) -> None:
-    s1 = [r for r in metrics_rows if r.get("stage") == "1_activations"]
+    filtered = _filter_metrics_rows(metrics_rows)
+    s1 = [r for r in filtered if r.get("stage") == "1_activations"]
     if not s1:
-        print("[SKIP] Stage 1 leaderboard: no '1_activations' rows found.")
+        print("[SKIP] Stage 1 leaderboard: no unfiltered '1_activations' rows found.")
         return
 
     s1.sort(key=lambda r: float(r["best_val_ema_balanced_f1"]))
-    base_rows = [r for r in s1 if r["experiment_name"] == "relu"]
-    base_ema = (
-        float(base_rows[0]["best_val_ema_balanced_f1"])
-        if base_rows
-        else float(np.median([float(r["best_val_ema_balanced_f1"]) for r in s1]))
-    )
+    ref_ema = float(np.median([float(r["best_val_ema_balanced_f1"]) for r in s1]))
 
     fig, (ax_main, ax_loss) = plt.subplots(
         1,
@@ -185,11 +260,11 @@ def plot_stage1_leaderboard(
         label="Min-Class Val F1",
     )
     ax_main.axvline(
-        base_ema,
+        ref_ema,
         color="#DC2626",
         linestyle="--",
         linewidth=1.3,
-        label=f"Baseline relu ({base_ema:.4f})",
+        label=f"Median ({ref_ema:.4f})",
     )
 
     xmin = max(0.0, min(min_c_vals) - 0.05)
@@ -204,7 +279,8 @@ def plot_stage1_leaderboard(
 
     for idx, r in enumerate(s1):
         ema = float(r["best_val_ema_balanced_f1"])
-        delta = ema - base_ema
+        delta = ema - ref_ema
+        norm_name = _norm_act_name(r["experiment_name"])
         ax_main.text(
             ema + 0.004,
             idx,
@@ -212,7 +288,7 @@ def plot_stage1_leaderboard(
             va="center",
             ha="left",
             fontsize=8.5,
-            fontweight="bold" if r["experiment_name"] in ("csinelu", "relu") else "normal",
+            fontweight="bold" if norm_name in ("csinelu", "swish") else "normal",
         )
 
     seen_families: set[str] = set()
@@ -238,7 +314,7 @@ def plot_stage1_leaderboard(
     )
     ax_loss.set_xlabel("Best Validation Cross-Entropy Loss")
     ax_loss.set_title("Best Val Loss (Convergence Epoch)")
-    max_loss = max(loss_vals)
+    max_loss = max(max(loss_vals), 1e-6)
     ax_loss.set_xlim(0, max_loss * 1.24)
     for idx, r in enumerate(s1):
         vloss = float(r["best_val_loss"])
@@ -263,15 +339,16 @@ def plot_stage1_leaderboard(
 def plot_stage2_combo_heatmap(
     metrics_rows: List[dict], out_dir: Path, dpi: int
 ) -> None:
-    s1 = [r for r in metrics_rows if r.get("stage") == "1_activations"]
-    s2 = [r for r in metrics_rows if r.get("stage") == "2_combos"]
+    filtered = _filter_metrics_rows(metrics_rows)
+    s1 = [r for r in filtered if r.get("stage") == "1_activations"]
+    s2 = [r for r in filtered if r.get("stage") == "2_combos"]
     if not s2:
-        print("[SKIP] Stage 2 heatmap: no '2_combos' rows found.")
+        print("[SKIP] Stage 2 heatmap: no unfiltered '2_combos' rows found.")
         return
 
     pool = sorted(
         {r["conv_activation"] for r in s2} | {r["head_activation"] for r in s2},
-        key=lambda x: (x != "relu", x != "csinelu", x),
+        key=lambda x: (_norm_act_name(x) != "csinelu", _norm_act_name(x) != "swish", x),
     )
 
     combined = s1 + s2
@@ -286,14 +363,12 @@ def plot_stage2_combo_heatmap(
             if matches:
                 score_mat[r_idx, c_idx] = max(matches)
 
-    base_matches = [
-        float(r["best_val_ema_balanced_f1"])
-        for r in combined
-        if r["conv_activation"] == "relu" and r["head_activation"] == "relu"
-    ]
-    base_ema = (
-        base_matches[0] if base_matches else float(np.nanmedian(score_mat))
-    )
+    valid_vals = score_mat[np.isfinite(score_mat)]
+    if not len(valid_vals):
+        print("[SKIP] Stage 2 heatmap: no valid combo scores found.")
+        return
+
+    ref_ema = float(np.nanmedian(score_mat))
 
     fig, (ax_hm, ax_top) = plt.subplots(
         1,
@@ -302,9 +377,8 @@ def plot_stage2_combo_heatmap(
         gridspec_kw={"width_ratios": [1.35, 1.0]},
     )
 
-    valid_vals = score_mat[np.isfinite(score_mat)]
-    vmin = float(valid_vals.min()) - 0.005 if len(valid_vals) else 0.0
-    vmax = float(valid_vals.max()) + 0.002 if len(valid_vals) else 1.0
+    vmin = float(valid_vals.min()) - 0.005
+    vmax = float(valid_vals.max()) + 0.002
 
     im = ax_hm.imshow(score_mat, cmap="YlGnBu", vmin=vmin, vmax=vmax, aspect="auto")
     cbar = fig.colorbar(im, ax=ax_hm, fraction=0.046, pad=0.04)
@@ -316,7 +390,7 @@ def plot_stage2_combo_heatmap(
     ax_hm.set_yticklabels(pool)
     ax_hm.set_xlabel("Classifier Head Activation")
     ax_hm.set_ylabel("Convolutional Backbone Activation")
-    ax_hm.set_title("Conv × Head Cross-Activation Matrix (f1_ema & Δ relu)")
+    ax_hm.set_title("Conv × Head Cross-Activation Matrix (f1_ema & Δ median)")
     ax_hm.grid(False)
 
     mid_val = 0.5 * (vmin + vmax)
@@ -324,7 +398,7 @@ def plot_stage2_combo_heatmap(
         for c in range(len(pool)):
             val = score_mat[r, c]
             if np.isfinite(val):
-                delta = val - base_ema
+                delta = val - ref_ema
                 txt_color = "white" if val > mid_val else "#111827"
                 ax_hm.text(
                     c,
@@ -348,40 +422,43 @@ def plot_stage2_combo_heatmap(
             best_by_pair[pair] = r
 
     top_rows = list(best_by_pair.values())[:12][::-1]
-    y_top = np.arange(len(top_rows))
-    top_emas = [float(r["best_val_ema_balanced_f1"]) for r in top_rows]
-    bar_colors = [
-        "#DC2626"
-        if "csinelu" in r["activation_name"]
-        else ("#4B5563" if r["activation_name"] == "relu" else "#059669")
-        for r in top_rows
-    ]
-    ax_top.barh(
-        y_top,
-        top_emas,
-        color=bar_colors,
-        height=0.65,
-        edgecolor="#1F2937",
-        linewidth=0.6,
-    )
-    ax_top.axvline(base_ema, color="#DC2626", linestyle="--", linewidth=1.2)
-    ax_top.set_yticks(y_top)
-    ax_top.set_yticklabels([r["activation_name"] for r in top_rows])
-    ax_top.set_xlim(
-        max(0.0, min(top_emas) - 0.025),
-        min(1.02, max(top_emas) + 0.035),
-    )
-    ax_top.set_xlabel("Val EMA Balanced F1")
-    ax_top.set_title("Top 12 Configurations (Stages 1 & 2)")
-    for idx, r in enumerate(top_rows):
-        ema = float(r["best_val_ema_balanced_f1"])
-        ax_top.text(
-            ema + 0.002,
-            idx,
-            f"{ema:.4f} ({ema - base_ema:+.4f})",
-            va="center",
-            fontsize=8.3,
+    if top_rows:
+        y_top = np.arange(len(top_rows))
+        top_emas = [float(r["best_val_ema_balanced_f1"]) for r in top_rows]
+        bar_colors = [
+            "#DC2626"
+            if "csinelu" in _norm_act_name(r["activation_name"])
+            else "#059669"
+            for r in top_rows
+        ]
+        ax_top.barh(
+            y_top,
+            top_emas,
+            color=bar_colors,
+            height=0.65,
+            edgecolor="#1F2937",
+            linewidth=0.6,
         )
+        ax_top.axvline(ref_ema, color="#DC2626", linestyle="--", linewidth=1.2)
+        ax_top.set_yticks(y_top)
+        ax_top.set_yticklabels([r["activation_name"] for r in top_rows])
+        ax_top.set_xlim(
+            max(0.0, min(top_emas) - 0.025),
+            min(1.02, max(top_emas) + 0.035),
+        )
+        ax_top.set_xlabel("Val EMA Balanced F1")
+        ax_top.set_title("Top 12 Configurations (Stages 1 & 2)")
+        for idx, r in enumerate(top_rows):
+            ema = float(r["best_val_ema_balanced_f1"])
+            ax_top.text(
+                ema + 0.002,
+                idx,
+                f"{ema:.4f} ({ema - ref_ema:+.4f})",
+                va="center",
+                fontsize=8.3,
+            )
+    else:
+        ax_top.axis("off")
 
     fig.suptitle(
         "NeuroLens CNN — Stage 2 Conv + Head Activation Combinations",
@@ -395,8 +472,9 @@ def plot_stage2_combo_heatmap(
 def plot_efficiency_pareto(
     metrics_rows: List[dict], out_dir: Path, dpi: int
 ) -> None:
+    filtered = _filter_metrics_rows(metrics_rows)
     dedup: Dict[tuple[str, str], dict] = {}
-    for r in metrics_rows:
+    for r in filtered:
         if r.get("stage") not in ("1_activations", "2_combos"):
             continue
         pair = (r["conv_activation"], r["head_activation"])
@@ -407,6 +485,7 @@ def plot_efficiency_pareto(
 
     sub = list(dedup.values())
     if not sub:
+        print("[SKIP] Efficiency Pareto: no unfiltered Stage 1/2 rows found.")
         return
 
     base_params = min(int(r["parameter_count"]) for r in sub)
@@ -449,21 +528,22 @@ def plot_efficiency_pareto(
     top_sorted = sorted(
         sub, key=lambda r: float(r["best_val_ema_balanced_f1"]), reverse=True
     )
-    top_names = {r["activation_name"] for r in top_sorted[:6]} | {
-        "relu",
+    top_names = {_norm_act_name(r["activation_name"]) for r in top_sorted[:6]} | {
         "csinelu",
+        "swish",
         "trainable_swish",
-        "prelu",
+        "vaf",
     }
     for r in sub:
-        if r["activation_name"] in top_names:
+        norm_name = _norm_act_name(r["activation_name"])
+        if norm_name in top_names:
             ax1.annotate(
                 r["activation_name"],
                 (float(r["mean_epoch_ms"]), float(r["best_val_ema_balanced_f1"])),
                 textcoords="offset points",
                 xytext=(5, 4),
                 fontsize=8,
-                fontweight="bold" if "csinelu" in r["activation_name"] else "normal",
+                fontweight="bold" if "csinelu" in norm_name else "normal",
             )
 
     ax1.set_xlabel("Mean Epoch Duration (ms)")
@@ -491,7 +571,7 @@ def plot_efficiency_pareto(
         ax2.set_yticklabels([r["experiment_name"] for r in s1])
         ax2.set_xlabel("Mean Epoch Time (ms)")
         ax2.set_title("Stage 1 Epoch Runtime & Extra Trainable Params")
-        xmax = max(ep_ms_vals)
+        xmax = max(max(ep_ms_vals), 1e-6)
         ax2.set_xlim(0, xmax * 1.28)
         for idx, r in enumerate(s1):
             extra = int(r["_extra_params"])
@@ -517,33 +597,52 @@ def plot_efficiency_pareto(
 def plot_training_curves(
     epoch_rows: List[dict], metrics_rows: List[dict], out_dir: Path, dpi: int
 ) -> None:
-    if not epoch_rows:
+    filtered_metrics = _filter_metrics_rows(metrics_rows)
+    allowed_run_ids = {
+        r["run_id"] for r in filtered_metrics if r.get("run_id") is not None
+    }
+    filtered_epochs = _filter_epoch_rows(epoch_rows, allowed_run_ids)
+    if not filtered_epochs:
         print("[SKIP] Training curves: epoch CSV is empty or missing.")
         return
 
-    s1_ep = [r for r in epoch_rows if r.get("stage") == "1_activations"]
+    s1_ep = [r for r in filtered_epochs if r.get("stage") == "1_activations"]
     if not s1_ep:
+        print("[SKIP] Training curves: no unfiltered '1_activations' epoch rows found.")
         return
 
-    available_names = {r["experiment_name"] for r in s1_ep}
+    available_by_norm: Dict[str, str] = {}
+    for r in s1_ep:
+        raw_name = str(r["experiment_name"])
+        available_by_norm.setdefault(_norm_act_name(raw_name), raw_name)
+
     s1_met = sorted(
-        [r for r in metrics_rows if r.get("stage") == "1_activations"],
+        [r for r in filtered_metrics if r.get("stage") == "1_activations"],
         key=lambda r: float(r["best_val_ema_balanced_f1"]),
         reverse=True,
     )
 
     selected: List[str] = []
-    for must_have in ("relu", "csinelu"):
-        if must_have in available_names:
-            selected.append(must_have)
+    for must_have in ("csinelu", "swish"):
+        if must_have in available_by_norm and available_by_norm[must_have] not in selected:
+            selected.append(available_by_norm[must_have])
     for r in s1_met:
-        name = r["experiment_name"]
-        if name in available_names and name not in selected:
-            selected.append(name)
-        if len(selected) >= 6:
+        norm_name = _norm_act_name(r["experiment_name"])
+        if norm_name in available_by_norm:
+            actual = available_by_norm[norm_name]
+            if actual not in selected:
+                selected.append(actual)
+        if len(selected) >= len(ALLOWED_ACTIVATIONS):
+            break
+    for actual in sorted(available_by_norm.values()):
+        if actual not in selected:
+            selected.append(actual)
+        if len(selected) >= len(ALLOWED_ACTIVATIONS):
             break
 
-    palette = ["#4B5563", "#DC2626", "#2563EB", "#059669", "#7C3AED", "#D97706"]
+    if not selected:
+        return
+
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 8.8), sharex=True)
     ax_tl, ax_vl, ax_ema, ax_minc = axes.flat
 
@@ -558,9 +657,10 @@ def plot_training_curves(
         val_ema = [float(r["val_ema_balanced_f1"]) for r in rows_act]
         val_minc = [float(r["val_min_class_f1"]) for r in rows_act]
 
-        color = palette[idx % len(palette)]
-        lw = 2.3 if name in ("relu", "csinelu") else 1.5
-        ls = "--" if name == "relu" else "-"
+        norm_name = _norm_act_name(name)
+        color = CURVE_PALETTE[idx % len(CURVE_PALETTE)]
+        lw = 2.3 if norm_name in ("csinelu", "swish") else 1.5
+        ls = "--" if norm_name == "swish" else "-"
 
         ax_tl.plot(epochs, tr_loss, color=color, lw=lw, ls=ls, label=name)
         ax_vl.plot(epochs, val_loss, color=color, lw=lw, ls=ls, label=name)
@@ -598,9 +698,9 @@ def plot_training_curves(
     ax_minc.set_ylabel("Min-Class F1")
     ax_minc.set_xlabel("Epoch")
 
-    ax_ema.legend(loc="lower right", ncol=2, fontsize=8.5)
+    ax_ema.legend(loc="lower right", ncol=3, fontsize=7.8)
     fig.suptitle(
-        "NeuroLens CNN — Stage 1 Training & Convergence Dynamics (Key Activations)",
+        "NeuroLens CNN — Stage 1 Training & Convergence Dynamics",
         fontsize=13,
         fontweight="bold",
         y=1.01,
@@ -611,9 +711,11 @@ def plot_training_curves(
 def plot_stage3_verification(
     metrics_rows: List[dict], stats_rows: List[dict], out_dir: Path, dpi: int
 ) -> None:
-    s3 = [r for r in metrics_rows if r.get("stage") == "3_verify"]
+    filtered = _filter_metrics_rows(metrics_rows)
+    filtered_stats = _filter_stats_rows(stats_rows)
+    s3 = [r for r in filtered if r.get("stage") == "3_verify"]
     if not s3:
-        print("[SKIP] Stage 3 verification: no '3_verify' rows found.")
+        print("[SKIP] Stage 3 verification: no unfiltered '3_verify' rows found.")
         return
 
     grouped: Dict[str, List[dict]] = {}
@@ -628,7 +730,6 @@ def plot_stage3_verification(
         agg.append(
             {
                 "experiment_name": name,
-                "is_base": name == "relu",
                 "test_f1_mean": float(np.mean(f1s)),
                 "test_f1_std": float(np.std(f1s, ddof=1)) if len(f1s) > 1 else 0.0,
                 "test_min_c_mean": float(np.mean(min_cs)),
@@ -637,7 +738,7 @@ def plot_stage3_verification(
             }
         )
 
-    agg.sort(key=lambda r: (r["is_base"], r["test_f1_mean"]), reverse=True)
+    agg.sort(key=lambda r: r["test_f1_mean"], reverse=True)
 
     fig, (ax_bar, ax_ci) = plt.subplots(
         1,
@@ -648,9 +749,7 @@ def plot_stage3_verification(
 
     y = np.arange(len(agg))
     colors = [
-        "#4B5563"
-        if r["experiment_name"] == "relu"
-        else ("#DC2626" if "csinelu" in r["experiment_name"] else "#2563EB")
+        "#DC2626" if "csinelu" in _norm_act_name(r["experiment_name"]) else "#2563EB"
         for r in agg
     ]
 
@@ -709,7 +808,7 @@ def plot_stage3_verification(
             fontsize=8.2,
         )
 
-    stats_by_name = {r["config_name"]: r for r in stats_rows}
+    stats_by_name = {r["config_name"]: r for r in filtered_stats}
     matched_stats = [
         stats_by_name[r["experiment_name"]]
         for r in agg
@@ -725,8 +824,8 @@ def plot_stage3_verification(
             lo = float(st["ci95_low"])
             hi = float(st["ci95_high"])
             pval = float(st["paired_t_pval"])
-            cfg_name = st["config_name"]
-            c = "#4B5563" if cfg_name == "relu" else ("#059669" if delta > 0 else "#D97706")
+            is_ref = delta == 0.0 and lo == 0.0 and hi == 0.0
+            c = "#4B5563" if is_ref else ("#059669" if delta > 0 else "#D97706")
             ax_ci.errorbar(
                 delta,
                 idx,
@@ -739,8 +838,8 @@ def plot_stage3_verification(
                 markersize=7,
             )
             lbl = (
-                "Baseline"
-                if cfg_name == "relu"
+                "Reference"
+                if is_ref
                 else f"Δ={delta:+.4f} [{lo:+.4f}, {hi:+.4f}] (p={pval:.3f})"
             )
             ax_ci.text(hi + 0.003, idx, lbl, va="center", fontsize=8.2)
@@ -750,8 +849,8 @@ def plot_stage3_verification(
         ax_ci.set_yticks(y)
         ax_ci.set_yticklabels([st["config_name"] for st in matched_stats])
         ax_ci.invert_yaxis()
-        ax_ci.set_xlabel("Paired Δ Test Macro F1 vs. Baseline (95% CI)")
-        ax_ci.set_title("Statistical Gain Over relu (Paired t-Test)")
+        ax_ci.set_xlabel("Paired Δ Test Macro F1 vs. Reference (95% CI)")
+        ax_ci.set_title("Statistical Gain vs. Reference (Paired t-Test)")
     else:
         ax_ci.axis("off")
 
@@ -767,7 +866,8 @@ def plot_stage3_verification(
 def plot_per_class_and_cm(
     metrics_rows: List[dict], out_dir: Path, dpi: int
 ) -> None:
-    s3 = [r for r in metrics_rows if r.get("stage") == "3_verify"]
+    filtered = _filter_metrics_rows(metrics_rows)
+    s3 = [r for r in filtered if r.get("stage") == "3_verify"]
     if not s3:
         return
 
@@ -780,7 +880,6 @@ def plot_per_class_and_cm(
     ax_cls = fig.add_subplot(gs[0, 0])
     x = np.arange(len(TUMOR_CLASSES))
     width = 0.8 / max(1, n_cfg)
-    palette = ["#4B5563", "#DC2626", "#2563EB", "#059669"]
 
     for idx, cfg in enumerate(configs):
         sub = [r for r in s3 if r["experiment_name"] == cfg]
@@ -796,7 +895,7 @@ def plot_per_class_and_cm(
             width=width * 0.92,
             yerr=stds,
             capsize=2.5,
-            color=palette[idx % len(palette)],
+            color=CURVE_PALETTE[idx % len(CURVE_PALETTE)],
             edgecolor="#111827",
             linewidth=0.5,
             label=cfg,
@@ -854,15 +953,10 @@ def plot_per_class_and_cm(
     _save_fig(fig, out_dir / "06_per_class_and_confusion_matrices.png", dpi)
 
 
-# =====================================================================
-# PART 2: INTERMEDIATE LAYER & FUNCTION TRACE VISUALIZER (07a & 07b)
-# =====================================================================
-
-
 def _load_saved_model(
     run_dir: Path,
     activation_arg: ActivationSpecType,
-    dropout_rate: float = 0.2,
+    dropout_rate: float = 0.25,
 ) -> tuple[CNNClassifier, ModelConfig, int]:
     conf_path = run_dir / "model.json"
     weights_path = run_dir / "model.weights.h5"
@@ -902,7 +996,6 @@ def _collect_leaf_layers(root: tf.keras.Model) -> List[tf.keras.layers.Layer]:
 
     _visit(root)
 
-    # Keep only leaf layers (layers that do not contain other Keras Layer objects)
     leaf_layers: List[tf.keras.layers.Layer] = []
     for lyr in all_layers:
         has_child = any(
@@ -937,14 +1030,6 @@ def _classify_layer_op(layer_obj: tf.keras.layers.Layer) -> str:
 def _extract_full_pipeline_trace(
     model: CNNClassifier, x_batch: tf.Tensor
 ) -> tuple[List[tuple[int, str, np.ndarray]], List[tuple[int, str, np.ndarray]], np.ndarray]:
-    """
-    Captures EVERY intermediate 4D feature map (H, W, C) inside each conv block:
-      Conv2D -> BatchNorm -> Activation -> MaxPool
-    Returns:
-      - full_steps:  [(block_idx, "B1: Conv2D", fmap), (1, "B1: BatchNorm", fmap), ...]
-      - block_posts: [(block_idx, "Conv 1 (post-act)", fmap), ...]
-      - probs:       softmax class probabilities (4,)
-    """
     leaf_layers = _collect_leaf_layers(model)
     raw_trace: List[tuple[str, bool, np.ndarray]] = []
     orig_layer_calls: Dict[int, Callable] = {}
@@ -1072,7 +1157,6 @@ def _extract_full_pipeline_trace(
         b_num = max(1, block_idx)
         full_steps.append((b_num, f"B{b_num}: {op_label}", fmap))
 
-    # Also build one post-activation summary per conv block (excluding MaxPool)
     block_posts: List[tuple[int, str, np.ndarray]] = []
     for b_num in range(1, block_idx + 1):
         b_steps = [
@@ -1163,17 +1247,17 @@ def _get_reference_sample(
     prep_spec = ExperimentSpec(
         stage="prep",
         name="viz_ref",
-        crop_to_brain=bool(int(ref_row["crop_to_brain"])),
-        n4_bias=bool(int(ref_row["n4_bias"])),
+        crop_to_brain=False,
+        n4_bias=False,
         input_size=input_size,
         aug_copies=0,
-        aug_preset=str(ref_row["aug_preset"]),
-        denoise_method=str(ref_row["denoise_method"]),
-        intensity_norm=str(ref_row["intensity_norm"]),
-        contrast_method=str(ref_row["contrast_method"]),
-        edge_filter=str(ref_row["edge_filter"]),
-        feature_channels=str(ref_row["feature_channels"]),
-        foreground_zscore=bool(int(ref_row["foreground_zscore"])),
+        aug_preset=str(ref_row.get("aug_preset") or "none"),
+        denoise_method="none",
+        intensity_norm="none",
+        contrast_method="none",
+        edge_filter="none",
+        feature_channels=str(ref_row.get("feature_channels") or "none"),
+        foreground_zscore=False,
         seed=seed,
     )
     in_channels = prep_spec.num_channels()
@@ -1305,7 +1389,7 @@ def _render_feature_grid(
                 ha="right",
                 va="center",
                 fontsize=8.0,
-                fontweight="bold" if "csinelu" in rec["name"] else "normal",
+                fontweight="bold" if "csinelu" in _norm_act_name(rec["name"]) else "normal",
                 labelpad=10,
             )
 
@@ -1370,20 +1454,21 @@ def plot_conv_and_intra_block_rows(
     *,
     dataset_path: str | None = "../data/images",
     image_path: str | None = None,
-    stages: Sequence[str] = ("2_combos",),
-    include_baseline: bool = True,
+    stages: Sequence[str] = ("1_activations", "2_combos"),
+    include_baseline: bool = False,
     include_pool_diagonals: bool = True,
     seed: int = 42,
     sample_index: int = 0,
     viz_mode: str = "mean",
     cmap: str = "magma",
-    dropout_rate: float = 0.2,
+    dropout_rate: float = 0.25,
     max_rows_per_page: int = 16,
     dpi: int = 180,
 ) -> None:
-    rows_seed = [r for r in metrics_rows if int(r["seed"]) == int(seed)]
+    filtered = _filter_metrics_rows(metrics_rows)
+    rows_seed = [r for r in filtered if int(r["seed"]) == int(seed)]
     if not rows_seed:
-        print(f"[SKIP] Conv feature maps: seed {seed} not found in metrics CSV.")
+        print(f"[SKIP] Conv feature maps: seed {seed} not found in filtered metrics CSV.")
         return
 
     selected_parts: List[dict] = []
@@ -1391,7 +1476,7 @@ def plot_conv_and_intra_block_rows(
         base_rows = [
             r
             for r in rows_seed
-            if r["stage"] == "1_activations" and r["experiment_name"] == "relu"
+            if r["stage"] == "1_activations" and _norm_act_name(r["experiment_name"]) == "swish"
         ]
         if base_rows:
             selected_parts.append(base_rows[0])
@@ -1422,7 +1507,7 @@ def plot_conv_and_intra_block_rows(
             runs_list.append(r)
 
     if not runs_list:
-        print("[SKIP] Conv feature maps: no matching runs found.")
+        print("[SKIP] Conv feature maps: no matching unfiltered runs found.")
         return
 
     x_sample, sample_desc = _get_reference_sample(
@@ -1477,7 +1562,6 @@ def plot_conv_and_intra_block_rows(
         print("[SKIP] Conv feature maps: no saved weights could be loaded.")
         return
 
-    # 1) Compact summary: post-activation feature map after each Conv block
     _render_feature_grid(
         records=records,
         step_key="block_posts",
@@ -1493,7 +1577,6 @@ def plot_conv_and_intra_block_rows(
         dpi=dpi,
     )
 
-    # 2) Full granular trace: Conv2D -> BatchNorm -> Activation -> MaxPool in one line per combo
     _render_feature_grid(
         records=records,
         step_key="full_steps",
@@ -1545,8 +1628,8 @@ def parse_args() -> argparse.Namespace:
         "--stages",
         type=str,
         nargs="+",
-        default=["2_combos"],
-        help="Stages to render in conv layer rows (e.g. 2_combos, or 1_activations 2_combos)",
+        default=["1_activations", "2_combos"],
+        help="Stages to render in conv layer rows (e.g. 1_activations, 2_combos)",
     )
     parser.add_argument("--no-baseline", action="store_true")
     parser.add_argument("--no-diagonals", action="store_true")
@@ -1560,7 +1643,7 @@ def parse_args() -> argparse.Namespace:
         default="mean",
     )
     parser.add_argument("--cmap", type=str, default="magma")
-    parser.add_argument("--dropout", type=float, default=0.2)
+    parser.add_argument("--dropout", type=float, default=0.25)
     parser.add_argument("--max-rows", type=int, default=16)
     parser.add_argument("--dpi", type=int, default=180)
     return parser.parse_args()
@@ -1574,12 +1657,21 @@ def main() -> None:
     if not metrics_path.exists():
         raise FileNotFoundError(f"Metrics CSV not found: {metrics_path}")
 
-    metrics_rows = _read_csv_rows(metrics_path)
-    epoch_rows = _read_csv_rows(Path(args.epochs))
-    stats_rows = _read_csv_rows(Path(args.stats))
+    metrics_rows = _filter_metrics_rows(_read_csv_rows(metrics_path))
+    if not metrics_rows:
+        raise ValueError(
+            "No unfiltered rows found for the allowed activations in metrics CSV."
+        )
+
+    allowed_run_ids = {
+        r["run_id"] for r in metrics_rows if r.get("run_id") is not None
+    }
+    epoch_rows = _filter_epoch_rows(
+        _read_csv_rows(Path(args.epochs)), allowed_run_ids
+    )
+    stats_rows = _filter_stats_rows(_read_csv_rows(Path(args.stats)))
     out_dir = Path(args.out_dir)
 
-    # Statistical & benchmark plots (01 - 06)
     plot_stage1_leaderboard(metrics_rows, out_dir, args.dpi)
     plot_stage2_combo_heatmap(metrics_rows, out_dir, args.dpi)
     plot_efficiency_pareto(metrics_rows, out_dir, args.dpi)
@@ -1587,7 +1679,6 @@ def main() -> None:
     plot_stage3_verification(metrics_rows, stats_rows, out_dir, args.dpi)
     plot_per_class_and_cm(metrics_rows, out_dir, args.dpi)
 
-    # Intermediate Conv / BatchNorm / Activation / MaxPool feature-map lines (07a & 07b)
     if not args.skip_conv_maps:
         plot_conv_and_intra_block_rows(
             metrics_rows=metrics_rows,
@@ -1596,7 +1687,7 @@ def main() -> None:
             dataset_path=args.dataset,
             image_path=args.image,
             stages=args.stages,
-            include_baseline=not args.no_baseline,
+            include_baseline=False,
             include_pool_diagonals=not args.no_diagonals,
             seed=args.seed,
             sample_index=args.sample_index,

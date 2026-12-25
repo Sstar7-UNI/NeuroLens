@@ -1,9 +1,10 @@
+import os
 import tensorflow as tf
 
 from neurolens.evaluation.ConfusionMatrix import ConfusionMatrix
 from neurolens.results.EvaluationReport import EvaluationReport
 
-BATCH_SIZE = 32
+BATCH_SIZE = 64
 class Tester:
     def __init__(self, preprocessor, repository, rule, batchSize: int = BATCH_SIZE):
         self._preprocessor = preprocessor
@@ -16,6 +17,18 @@ class Tester:
 
     def evaluate(self, split) -> EvaluationReport:
         samples = list(split.getTestSet())
+        if not samples:
+            raise ValueError("Test split is empty.")
+
+        testPaths = {os.path.realpath(s.imagePath) for s in samples}
+        for getterName in ("getTrainingSet", "getValidationSet"):
+            getter = getattr(split, getterName, None)
+            if callable(getter):
+                otherPaths = {os.path.realpath(s.imagePath) for s in (getter() or [])}
+                overlap = testPaths & otherPaths
+                if overlap:
+                    raise ValueError(f"Test set overlaps {getterName}: {len(overlap)} files")
+
         config = self._repository.loadConfig()
         self._preprocessor.setNormalization(config.normalizationMean, config.normalizationStd)
         model = self._repository.loadModel(config)

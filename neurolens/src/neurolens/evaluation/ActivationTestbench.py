@@ -37,6 +37,16 @@ def _fin(v: float, default: float = 1e9) -> float:
     return v if math.isfinite(v) else default
 
 
+def _norm_act_name(value: object) -> str:
+    norm = str(value or "").strip().lower().replace("-", "_")
+    return "csinelu" if norm == "c_sinelu" else norm
+
+
+_NEW_FAMILY_MAP: Dict[str, str] = {
+    _norm_act_name(act): str(fam) for fam, act in ALL_NEW_ACTIVATIONS
+}
+
+
 @dataclass
 class ActivationSpec:
     stage: str
@@ -74,8 +84,8 @@ class _ActivationRepository:
         self._confPath = str(self.run_dir / "model.json")
         self._config: ModelConfig | None = None
         self._in_channels: int = 1
-        self._conv_activation: str = "relu"
-        self._head_activation: str = "relu"
+        self._conv_activation: str = "swish"
+        self._head_activation: str = "swish"
 
     def getCheckpointPath(self) -> str:
         return self._checkpoint
@@ -115,15 +125,15 @@ class _ActivationRepository:
             return self._config
         raw = json.loads(Path(self._confPath).read_text(encoding="utf-8"))
         self._in_channels = int(raw.pop("inChannels", 1))
-        self._conv_activation = str(raw.pop("convActivation", "relu"))
-        self._head_activation = str(raw.pop("headActivation", "relu"))
+        self._conv_activation = str(raw.pop("convActivation", "swish"))
+        self._head_activation = str(raw.pop("headActivation", "swish"))
         self._config = ModelConfig(**raw)
         return self._config
 
     def loadModel(
         self,
         activation: ActivationSpecType,
-        dropout_rate: float = 0.2,
+        dropout_rate: float = 0.25,
         config: ModelConfig | None = None,
         in_channels: int | None = None,
     ) -> CNNClassifier:
@@ -139,22 +149,28 @@ class _ActivationRepository:
 class ActivationTestbench:
 
     BASE_ACTIVATIONS: List[tuple[str, str]] = [
-        ("Baseline", "relu"),
-        ("Rectified", "leaky_relu"),
-        ("Rectified", "prelu"),
-        ("Rectified", "relu6"),
-        ("Exponential", "elu"),
-        ("Exponential", "selu"),
-        ("Exponential", "celu"),
-        ("SmoothGated", "gelu"),
         ("SmoothGated", "swish"),
-        ("SmoothGated", "mish"),
-        ("SmoothGated", "hard_swish"),
+        ("Rectified", "leaky_relu"),
+        ("Rectified", "relu6"),
+        ("SmoothGated", "gelu"),
+        ("Exponential", "elu"),
         ("Parametric", "trainable_swish"),
         ("CustomSine", "csinelu"),
     ]
 
-    ALL_ACTIVATIONS: List[tuple[str, str]] = BASE_ACTIVATIONS + ALL_NEW_ACTIVATIONS
+    ALL_ACTIVATIONS: List[tuple[str, str]] = [
+        ("SmoothGated", "swish"),
+        ("Rectified", "leaky_relu"),
+        ("Rectified", "relu6"),
+        ("SmoothGated", "gelu"),
+        ("Exponential", "elu"),
+        (_NEW_FAMILY_MAP.get("vaf", "Parametric"), "vaf"),
+        (_NEW_FAMILY_MAP.get("prppsg", "SmoothGated"), "prppsg"),
+        (_NEW_FAMILY_MAP.get("soft_clipping", "SmoothGated"), "soft_clipping"),
+        ("Parametric", "trainable_swish"),
+        (_NEW_FAMILY_MAP.get("apl", "Parametric"), "apl"),
+        ("CustomSine", "csinelu"),
+    ]
 
     CSV_FIELDS = [
         "run_id",
@@ -317,7 +333,7 @@ class ActivationTestbench:
         "val_ema_balanced_f1",
     }
 
-    BASELINE_NAME = "relu"
+    BASELINE_NAME = "swish"
 
     def __init__(
         self,
@@ -328,28 +344,28 @@ class ActivationTestbench:
         work_dir: str = "results/testbench_activation_runs",
         *,
         train_per_class: int = 150,
-        val_total: int = 400,
+        val_total: int = 1120,
         all_data: bool = False,
         input_size: int = 128,
-        aug_copies: int = 8,
+        aug_copies: int = 2,
         aug_preset: str = "mri_full",
-        crop_to_brain: bool = True,
-        n4_bias: bool = True,
-        denoise_method: str = "median",
+        crop_to_brain: bool = False,
+        n4_bias: bool = False,
+        denoise_method: str = "none",
         intensity_norm: str = "none",
-        contrast_method: str = "CLAHE_2.0_8",
+        contrast_method: str = "none",
         edge_filter: str = "none",
         feature_channels: str = "none",
-        foreground_zscore: bool = True,
+        foreground_zscore: bool = False,
         filter_counts: Sequence[int] = (16, 32, 64),
-        epochs: int = 35,
+        epochs: int = 60,
         batch_size: int = 64,
         learning_rate: float = 1e-3,
         weight_decay: float = 1e-4,
-        dropout_rate: float = 0.2,
-        patience: int = 6,
-        ema_alpha: float = 0.5,
-        combo_top_k: int = 20,
+        dropout_rate: float = 0.25,
+        patience: int = 10,
+        ema_alpha: float = 0.4,
+        combo_top_k: int = 11,
         full_grid: bool = False,
         seeds: Sequence[int] = (42, 100, 2026),
         num_workers: int | None = None,
@@ -399,7 +415,7 @@ class ActivationTestbench:
 
         self._base_preprocess = ExperimentSpec(
             stage="prep",
-            name="fixed_mri_pipeline",
+            name="unfiltered_pipeline",
             crop_to_brain=bool(crop_to_brain),
             n4_bias=bool(n4_bias),
             input_size=self.input_size,
@@ -416,7 +432,6 @@ class ActivationTestbench:
 
         self._class_order = list(TumorClass)
         self._prep_engine = self._build_prep_engine(self.train_per_class)
-        # Override Testbench's global XLA autoclustering so each activation runs directly on cuDNN
         tf.config.optimizer.set_jit(False)
 
         for p in (
@@ -438,6 +453,7 @@ class ActivationTestbench:
 
         self._suite_start = time.perf_counter()
         self._run_counter = 0
+        self._all_csv_keys: set[tuple[str, str, int]] = set()
         self._completed_runs: dict[tuple[str, str, int], dict] = {}
         self._completed_by_sig: dict[tuple[str, int], dict] = {}
         self._run_dirs_by_sig: dict[tuple[str, int], Path] = {}
@@ -472,6 +488,36 @@ class ActivationTestbench:
     def _log(self, msg: str, level: int = 1) -> None:
         if self.verbose >= level:
             print(msg, flush=True)
+
+    def _row_matches_spec(self, row: dict, spec: ActivationSpec) -> bool:
+        prep = self._base_preprocess
+        return (
+            _norm_act_name(row.get("conv_activation")) == _norm_act_name(spec.conv_activation)
+            and _norm_act_name(row.get("head_activation")) == _norm_act_name(spec.head_activation)
+            and int(row.get("crop_to_brain", -1)) == int(prep.crop_to_brain)
+            and int(row.get("n4_bias", -1)) == int(prep.n4_bias)
+            and int(row.get("input_size", -1)) == int(prep.input_size)
+            and int(row.get("aug_copies", -1)) == int(prep.aug_copies)
+            and str(row.get("aug_preset", "")) == str(prep.aug_preset)
+            and str(row.get("denoise_method", "")) == str(prep.denoise_method)
+            and str(row.get("edge_filter", "")) == str(prep.edge_filter)
+            and str(row.get("contrast_method", "")) == str(prep.contrast_method)
+            and str(row.get("intensity_norm", "")) == str(prep.intensity_norm)
+            and str(row.get("feature_channels", "")) == str(prep.feature_channels)
+            and int(row.get("foreground_zscore", -1)) == int(prep.foreground_zscore)
+            and str(row.get("pipeline_signature", "")) == prep.pipeline_signature()
+            and int(row.get("val_total", -1)) == int(self.val_total)
+        )
+
+    @staticmethod
+    def _verify_split_disjoint(split) -> None:
+        train_paths = {os.path.realpath(r.imagePath) for r in split.getTrainingSet()}
+        val_paths = {os.path.realpath(r.imagePath) for r in split.getValidationSet()}
+        test_paths = {os.path.realpath(r.imagePath) for r in split.getTestSet()}
+        if train_paths & val_paths:
+            raise ValueError("Train/val path overlap detected in ActivationTestbench split.")
+        if (train_paths | val_paths) & test_paths:
+            raise ValueError("Test path leaked into train/val in ActivationTestbench split.")
 
     def _archive_incompatible_csv(self, csv_path: Path) -> None:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -548,6 +594,7 @@ class ActivationTestbench:
 
     def _register_completed_row(self, row: dict) -> None:
         key = (row["stage"], row["experiment_name"], int(row["seed"]))
+        self._all_csv_keys.add(key)
         self._completed_runs[key] = row
         cfg_sig = (
             f"conv_act={row['conv_activation']}|head_act={row['head_activation']}|"
@@ -581,7 +628,7 @@ class ActivationTestbench:
                     parsed["stage"],
                     parsed["experiment_name"],
                     int(parsed["seed"]),
-                ) not in self._completed_runs:
+                ) not in self._all_csv_keys:
                     needs_rewrite = True
                     continue
                 valid_rows.append(parsed)
@@ -616,6 +663,7 @@ class ActivationTestbench:
 
         if not self.all_data:
             split = engine.build_stratified_split(seed)
+            self._verify_split_disjoint(split)
             self._effective_train_per_class[seed] = int(
                 len(split.getTrainingSet()) // n_classes
             )
@@ -642,6 +690,7 @@ class ActivationTestbench:
                 "No valid stratified split found (dataset too small for val_total)."
             )
 
+        self._verify_split_disjoint(best_split)
         engine.train_per_class = best_per_class
         engine._splits_by_seed[seed] = best_split
         self._effective_train_per_class[seed] = int(
@@ -725,260 +774,280 @@ class ActivationTestbench:
             self.work_dir / f"run_{run_id:04d}_{spec.stage}_{safe_name}_s{spec.seed}"
         )
         repo = _ActivationRepository(run_dir)
-        model, model_cfg = self._build_model(spec, mean, std)
+        model = None
+        optimizer = None
+        X_train_t = None
+        y_train_t = None
+        X_val_t = None
+        y_val_t = None
+        best_model = None
 
-        X_train_t = tf.constant(X_train, dtype=tf.float32)
-        y_train_t = tf.constant(y_train, dtype=tf.int32)
-        X_val_t = tf.constant(X_val, dtype=tf.float32)
-        y_val_t = tf.constant(y_val, dtype=tf.int32)
+        try:
+            model, model_cfg = self._build_model(spec, mean, std)
 
-        copies = max(0, int(self.aug_copies))
-        n_base = int(X_train.shape[0])
-        n_train_total = n_base * (copies + 1)
-        n_val_total = int(X_val.shape[0])
-        batch_size = int(self.batch_size)
-        steps_per_epoch = max(1, math.ceil(n_train_total / batch_size))
+            X_train_t = tf.constant(X_train, dtype=tf.float32)
+            y_train_t = tf.constant(y_train, dtype=tf.int32)
+            X_val_t = tf.constant(X_val, dtype=tf.float32)
+            y_val_t = tf.constant(y_val, dtype=tf.int32)
 
-        lr_schedule = tf.keras.optimizers.schedules.CosineDecay(
-            initial_learning_rate=self.learning_rate,
-            decay_steps=max(1, self.epochs * steps_per_epoch),
-            alpha=0.01,
-        )
-        optimizer = tf.keras.optimizers.AdamW(
-            learning_rate=lr_schedule,
-            weight_decay=self.weight_decay,
-            clipnorm=1.0,
-        )
-        ce_loss = tf.keras.losses.CategoricalCrossentropy(from_logits=True)
+            copies = max(0, int(self.aug_copies))
+            use_aug = copies > 0 and self.aug_preset.strip().lower() != "none"
+            n_base = int(X_train.shape[0])
+            n_train_total = n_base * (copies + 1) if use_aug else n_base
+            n_val_total = int(X_val.shape[0])
+            batch_size = int(self.batch_size)
+            steps_per_epoch = max(1, math.ceil(n_train_total / batch_size))
 
-        @tf.function
-        def _run_train_epoch():
-            shuffled_idx = tf.random.shuffle(tf.range(n_train_total, dtype=tf.int32))
-            loss_sum = tf.constant(0.0, dtype=tf.float32)
-            batches = tf.constant(0, dtype=tf.int32)
-            cm = tf.zeros((n_classes, n_classes), dtype=tf.int32)
+            lr_schedule = tf.keras.optimizers.schedules.CosineDecay(
+                initial_learning_rate=self.learning_rate,
+                decay_steps=max(1, self.epochs * steps_per_epoch),
+                alpha=0.01,
+            )
+            optimizer = tf.keras.optimizers.AdamW(
+                learning_rate=lr_schedule,
+                weight_decay=self.weight_decay,
+                clipnorm=1.0,
+            )
+            ce_loss = tf.keras.losses.CategoricalCrossentropy(from_logits=True)
 
-            for start in tf.range(0, n_train_total, batch_size):
-                end = tf.minimum(start + batch_size, n_train_total)
-                b_idx = shuffled_idx[start:end]
-                img_idx = tf.math.floormod(b_idx, n_base)
-                bx = tf.gather(X_train_t, img_idx)
-                by = tf.gather(y_train_t, img_idx)
+            @tf.function
+            def _run_train_epoch():
+                shuffled_idx = tf.random.shuffle(tf.range(n_train_total, dtype=tf.int32))
+                loss_sum = tf.constant(0.0, dtype=tf.float32)
+                batches = tf.constant(0, dtype=tf.int32)
+                cm = tf.zeros((n_classes, n_classes), dtype=tf.int32)
 
-                if copies > 0:
-                    is_aug = tf.reshape(b_idx >= n_base, [-1, 1, 1, 1])
-                    bx = tf.where(
-                        is_aug,
-                        Testbench._augment_batch_gpu(bx, self.aug_preset),
-                        bx,
+                for start in tf.range(0, n_train_total, batch_size):
+                    end = tf.minimum(start + batch_size, n_train_total)
+                    b_idx = shuffled_idx[start:end]
+                    img_idx = tf.math.floormod(b_idx, n_base)
+                    bx = tf.gather(X_train_t, img_idx)
+                    by = tf.gather(y_train_t, img_idx)
+
+                    if use_aug:
+                        is_aug = tf.reshape(b_idx >= n_base, [-1, 1, 1, 1])
+                        bx = tf.where(
+                            is_aug,
+                            Testbench._augment_batch_gpu(bx, self.aug_preset),
+                            bx,
+                        )
+
+                    with tf.GradientTape() as tape:
+                        logits = model(bx, training=True)
+                        loss = ce_loss(tf.one_hot(by, depth=n_classes), logits)
+                        if model.losses:
+                            loss = loss + tf.add_n(model.losses)
+                    grads = tape.gradient(loss, model.trainable_variables)
+                    grads_and_vars = [
+                        (g, v)
+                        for g, v in zip(grads, model.trainable_variables)
+                        if g is not None
+                    ]
+                    optimizer.apply_gradients(grads_and_vars)
+
+                    loss_sum += tf.cast(loss, tf.float32)
+                    batches += 1
+                    preds = tf.argmax(logits, axis=-1, output_type=tf.int32)
+                    cm += tf.matmul(
+                        tf.one_hot(by, depth=n_classes, dtype=tf.int32),
+                        tf.one_hot(preds, depth=n_classes, dtype=tf.int32),
+                        transpose_a=True,
                     )
 
-                with tf.GradientTape() as tape:
-                    logits = model(bx, training=True)
+                return (
+                    tf.cast(loss_sum, tf.float64) / tf.cast(tf.maximum(1, batches), tf.float64),
+                    tf.cast(cm, tf.int64),
+                )
+
+            @tf.function
+            def _run_val_epoch():
+                loss_sum = tf.constant(0.0, dtype=tf.float32)
+                batches = tf.constant(0, dtype=tf.int32)
+                cm = tf.zeros((n_classes, n_classes), dtype=tf.int32)
+
+                for start in tf.range(0, n_val_total, batch_size):
+                    end = tf.minimum(start + batch_size, n_val_total)
+                    bx = X_val_t[start:end]
+                    by = y_val_t[start:end]
+                    logits = model(bx, training=False)
                     loss = ce_loss(tf.one_hot(by, depth=n_classes), logits)
-                    if model.losses:
-                        loss = loss + tf.add_n(model.losses)
-                grads = tape.gradient(loss, model.trainable_variables)
-                optimizer.apply_gradients(zip(grads, model.trainable_variables))
 
-                loss_sum += tf.cast(loss, tf.float32)
-                batches += 1
-                preds = tf.argmax(logits, axis=-1, output_type=tf.int32)
-                cm += tf.matmul(
-                    tf.one_hot(by, depth=n_classes, dtype=tf.int32),
-                    tf.one_hot(preds, depth=n_classes, dtype=tf.int32),
-                    transpose_a=True,
+                    loss_sum += tf.cast(loss, tf.float32)
+                    batches += 1
+                    preds = tf.argmax(logits, axis=-1, output_type=tf.int32)
+                    cm += tf.matmul(
+                        tf.one_hot(by, depth=n_classes, dtype=tf.int32),
+                        tf.one_hot(preds, depth=n_classes, dtype=tf.int32),
+                        transpose_a=True,
+                    )
+
+                return (
+                    tf.cast(loss_sum, tf.float64) / tf.cast(tf.maximum(1, batches), tf.float64),
+                    tf.cast(cm, tf.int64),
                 )
 
-            return (
-                tf.cast(loss_sum, tf.float64) / tf.cast(tf.maximum(1, batches), tf.float64),
-                tf.cast(cm, tf.int64),
-            )
+            best_ema_bal = -1.0
+            best_val_macro = -1.0
+            best_val_min_c = -1.0
+            best_val_std = 0.0
+            best_val_loss = float("inf")
+            best_epoch = 0
+            ema_raw = 0.0
+            epochs_no_improve = 0
+            epoch_rows: List[dict] = []
+            epoch_durations_ms: List[float] = []
+            final_train_loss = 0.0
 
-        @tf.function
-        def _run_val_epoch():
-            loss_sum = tf.constant(0.0, dtype=tf.float32)
-            batches = tf.constant(0, dtype=tf.int32)
-            cm = tf.zeros((n_classes, n_classes), dtype=tf.int32)
+            prep = self._base_preprocess
+            train_t0 = time.perf_counter()
+            for epoch in range(1, self.epochs + 1):
+                ep_t0 = time.perf_counter()
 
-            for start in tf.range(0, n_val_total, batch_size):
-                end = tf.minimum(start + batch_size, n_val_total)
-                bx = X_val_t[start:end]
-                by = y_val_t[start:end]
-                logits = model(bx, training=False)
-                loss = ce_loss(tf.one_hot(by, depth=n_classes), logits)
+                tr_loss_t, tr_cm_t = _run_train_epoch()
+                val_loss_t, val_cm_t = _run_val_epoch()
 
-                loss_sum += tf.cast(loss, tf.float32)
-                batches += 1
-                preds = tf.argmax(logits, axis=-1, output_type=tf.int32)
-                cm += tf.matmul(
-                    tf.one_hot(by, depth=n_classes, dtype=tf.int32),
-                    tf.one_hot(preds, depth=n_classes, dtype=tf.int32),
-                    transpose_a=True,
+                train_loss = float(tr_loss_t.numpy())
+                val_loss = float(val_loss_t.numpy())
+                ep_ms = (time.perf_counter() - ep_t0) * 1000.0
+                epoch_durations_ms.append(ep_ms)
+                final_train_loss = train_loss
+
+                if not math.isfinite(train_loss) or not math.isfinite(val_loss):
+                    break
+
+                tr_cm = tr_cm_t.numpy()
+                val_cm = val_cm_t.numpy()
+
+                train_macro, _, _, _ = Testbench._class_f1_stats_from_cm(tr_cm)
+                val_macro, val_min_c, val_std, val_bal = Testbench._class_f1_stats_from_cm(
+                    val_cm
                 )
 
-            return (
-                tf.cast(loss_sum, tf.float64) / tf.cast(tf.maximum(1, batches), tf.float64),
-                tf.cast(cm, tf.int64),
-            )
+                ema_raw = self.ema_alpha * val_bal + (1.0 - self.ema_alpha) * ema_raw
+                ema_bal = ema_raw / (1.0 - (1.0 - self.ema_alpha) ** epoch)
 
-        best_ema_bal = -1.0
-        best_val_macro = -1.0
-        best_val_min_c = -1.0
-        best_val_std = 0.0
-        best_val_loss = float("inf")
-        best_epoch = 0
-        ema_raw = 0.0
-        epochs_no_improve = 0
-        epoch_rows: List[dict] = []
-        epoch_durations_ms: List[float] = []
-        final_train_loss = 0.0
+                is_best = (ema_bal > best_ema_bal + 1e-5) or (
+                    abs(ema_bal - best_ema_bal) <= 1e-5 and val_loss < best_val_loss
+                )
+                if is_best:
+                    best_ema_bal = ema_bal
+                    best_val_macro = val_macro
+                    best_val_min_c = val_min_c
+                    best_val_std = val_std
+                    best_val_loss = val_loss
+                    best_epoch = epoch
+                    epochs_no_improve = 0
+                    model.save_weights(repo.getCheckpointPath())
+                    model_cfg.epochsTrained = epoch
+                    repo.saveConfig(
+                        model_cfg,
+                        in_channels=in_channels,
+                        conv_activation=spec.conv_activation,
+                        head_activation=spec.head_activation,
+                    )
+                else:
+                    epochs_no_improve += 1
 
-        prep = self._base_preprocess
-        train_t0 = time.perf_counter()
-        for epoch in range(1, self.epochs + 1):
-            ep_t0 = time.perf_counter()
+                epoch_rows.append(
+                    {
+                        "run_id": run_id,
+                        "stage": spec.stage,
+                        "experiment_name": spec.name,
+                        "activation_family": spec.family,
+                        "conv_activation": spec.conv_activation,
+                        "head_activation": spec.head_activation,
+                        "activation_name": spec.activation_label,
+                        "seed": spec.seed,
+                        "pipeline_signature": prep.pipeline_signature(),
+                        "epoch": epoch,
+                        "is_best_epoch": int(is_best),
+                        "duration_ms": round(ep_ms, 2),
+                        "train_loss": round(_fin(train_loss), 6),
+                        "train_macro_f1": round(train_macro, 6),
+                        "val_loss": round(_fin(val_loss), 6),
+                        "val_macro_f1": round(val_macro, 6),
+                        "val_min_class_f1": round(val_min_c, 6),
+                        "val_f1_std": round(val_std, 6),
+                        "val_ema_balanced_f1": round(ema_bal, 6),
+                    }
+                )
 
-            tr_loss_t, tr_cm_t = _run_train_epoch()
-            val_loss_t, val_cm_t = _run_val_epoch()
+                self._log(
+                    f"      ep {epoch:02d}/{self.epochs:02d} ({ep_ms:5.0f}ms) | "
+                    f"tr_loss={train_loss:.4f} | val_f1={val_macro:.4f} "
+                    f"min_c={val_min_c:.4f} f1_ema={ema_bal:.4f}{'*' if is_best else ''}",
+                    level=2,
+                )
 
-            train_loss = float(tr_loss_t.numpy())
-            val_loss = float(val_loss_t.numpy())
-            tr_cm = tr_cm_t.numpy()
-            val_cm = val_cm_t.numpy()
+                if epoch >= 10 and epochs_no_improve >= self.patience:
+                    break
 
-            train_macro, _, _, _ = Testbench._class_f1_stats_from_cm(tr_cm)
-            val_macro, val_min_c, val_std, val_bal = Testbench._class_f1_stats_from_cm(
-                val_cm
-            )
+            if best_epoch == 0:
+                raise RuntimeError(
+                    f"Training diverged for {spec.stage}/{spec.name} (seed={spec.seed}); no finite checkpoint saved."
+                )
 
-            ema_raw = self.ema_alpha * val_bal + (1.0 - self.ema_alpha) * ema_raw
-            ema_bal = ema_raw / (1.0 - (1.0 - self.ema_alpha) ** epoch)
+            train_time_s = time.perf_counter() - train_t0
+            epochs_completed = len(epoch_rows)
 
-            ep_ms = (time.perf_counter() - ep_t0) * 1000.0
-            epoch_durations_ms.append(ep_ms)
-            final_train_loss = train_loss
-
-            is_best = (ema_bal > best_ema_bal + 1e-5) or (
-                abs(ema_bal - best_ema_bal) <= 1e-5 and val_loss < best_val_loss
-            )
-            if is_best:
-                best_ema_bal = ema_bal
-                best_val_macro = val_macro
-                best_val_min_c = val_min_c
-                best_val_std = val_std
-                best_val_loss = val_loss
-                best_epoch = epoch
-                epochs_no_improve = 0
-                model.save_weights(repo.getCheckpointPath())
-                model_cfg.epochsTrained = epoch
-                repo.saveConfig(
-                    model_cfg,
+            if include_test and X_test is not None and y_test is not None:
+                best_model = repo.loadModel(
+                    activation=spec.activation_arg,
+                    dropout_rate=self.dropout_rate,
+                    config=model_cfg,
                     in_channels=in_channels,
-                    conv_activation=spec.conv_activation,
-                    head_activation=spec.head_activation,
+                )
+                test_metrics = self._prep_engine._evaluate_test_set(
+                    best_model, X_test, y_test
                 )
             else:
-                epochs_no_improve += 1
+                test_metrics = Testbench._empty_test_metrics()
 
-            epoch_rows.append(
-                {
-                    "run_id": run_id,
-                    "stage": spec.stage,
-                    "experiment_name": spec.name,
-                    "activation_family": spec.family,
-                    "conv_activation": spec.conv_activation,
-                    "head_activation": spec.head_activation,
-                    "activation_name": spec.activation_label,
-                    "seed": spec.seed,
-                    "pipeline_signature": prep.pipeline_signature(),
-                    "epoch": epoch,
-                    "is_best_epoch": int(is_best),
-                    "duration_ms": round(ep_ms, 2),
-                    "train_loss": round(_fin(train_loss), 6),
-                    "train_macro_f1": round(train_macro, 6),
-                    "val_loss": round(_fin(val_loss), 6),
-                    "val_macro_f1": round(val_macro, 6),
-                    "val_min_class_f1": round(val_min_c, 6),
-                    "val_f1_std": round(val_std, 6),
-                    "val_ema_balanced_f1": round(ema_bal, 6),
-                }
-            )
+            summary_row = {
+                "run_id": run_id,
+                "stage": spec.stage,
+                "experiment_name": spec.name,
+                "activation_family": spec.family,
+                "conv_activation": spec.conv_activation,
+                "head_activation": spec.head_activation,
+                "activation_name": spec.activation_label,
+                "seed": spec.seed,
+                "train_per_class": effective_tpc,
+                "val_total": int(X_val.shape[0]),
+                "crop_to_brain": int(prep.crop_to_brain),
+                "n4_bias": int(prep.n4_bias),
+                "input_size": int(prep.input_size),
+                "aug_copies": int(prep.aug_copies),
+                "aug_preset": prep.aug_preset,
+                "denoise_method": prep.denoise_method,
+                "edge_filter": prep.edge_filter,
+                "contrast_method": prep.contrast_method,
+                "intensity_norm": prep.intensity_norm,
+                "feature_channels": prep.feature_channels,
+                "foreground_zscore": int(prep.foreground_zscore),
+                "pipeline_signature": prep.pipeline_signature(),
+                "epochs_completed": epochs_completed,
+                "best_epoch": best_epoch,
+                "train_time_s": round(train_time_s, 3),
+                "mean_epoch_ms": round(float(np.mean(epoch_durations_ms)), 2),
+                "parameter_count": int(model_cfg.parameterCount),
+                "final_train_loss": round(_fin(final_train_loss), 6),
+                "best_val_loss": round(_fin(best_val_loss), 6),
+                "best_val_macro_f1": round(best_val_macro, 6),
+                "best_val_min_class_f1": round(best_val_min_c, 6),
+                "best_val_f1_std": round(best_val_std, 6),
+                "best_val_ema_balanced_f1": round(best_ema_bal, 6),
+                **test_metrics,
+            }
 
-            self._log(
-                f"      ep {epoch:02d}/{self.epochs:02d} ({ep_ms:5.0f}ms) | "
-                f"tr_loss={train_loss:.4f} | val_f1={val_macro:.4f} "
-                f"min_c={val_min_c:.4f} f1_ema={ema_bal:.4f}{'*' if is_best else ''}",
-                level=2,
-            )
-
-            if not math.isfinite(train_loss):
-                break
-
-            if epoch >= 10 and epochs_no_improve >= self.patience:
-                break
-
-        train_time_s = time.perf_counter() - train_t0
-        epochs_completed = len(epoch_rows)
-
-        if include_test and X_test is not None and y_test is not None:
-            best_model = repo.loadModel(
-                activation=spec.activation_arg,
-                dropout_rate=self.dropout_rate,
-                config=model_cfg,
-                in_channels=in_channels,
-            )
-            test_metrics = self._prep_engine._evaluate_test_set(
-                best_model, X_test, y_test
-            )
-        else:
-            test_metrics = Testbench._empty_test_metrics()
-
-        summary_row = {
-            "run_id": run_id,
-            "stage": spec.stage,
-            "experiment_name": spec.name,
-            "activation_family": spec.family,
-            "conv_activation": spec.conv_activation,
-            "head_activation": spec.head_activation,
-            "activation_name": spec.activation_label,
-            "seed": spec.seed,
-            "train_per_class": effective_tpc,
-            "val_total": int(X_val.shape[0]),
-            "crop_to_brain": int(prep.crop_to_brain),
-            "n4_bias": int(prep.n4_bias),
-            "input_size": int(prep.input_size),
-            "aug_copies": int(prep.aug_copies),
-            "aug_preset": prep.aug_preset,
-            "denoise_method": prep.denoise_method,
-            "edge_filter": prep.edge_filter,
-            "contrast_method": prep.contrast_method,
-            "intensity_norm": prep.intensity_norm,
-            "feature_channels": prep.feature_channels,
-            "foreground_zscore": int(prep.foreground_zscore),
-            "pipeline_signature": prep.pipeline_signature(),
-            "epochs_completed": epochs_completed,
-            "best_epoch": best_epoch,
-            "train_time_s": round(train_time_s, 3),
-            "mean_epoch_ms": round(float(np.mean(epoch_durations_ms)), 2),
-            "parameter_count": int(model_cfg.parameterCount),
-            "final_train_loss": round(_fin(final_train_loss), 6),
-            "best_val_loss": round(_fin(best_val_loss), 6),
-            "best_val_macro_f1": round(best_val_macro, 6),
-            "best_val_min_class_f1": round(best_val_min_c, 6),
-            "best_val_f1_std": round(best_val_std, 6),
-            "best_val_ema_balanced_f1": round(best_ema_bal, 6),
-            **test_metrics,
-        }
-
-        self._append_csv_rows(self.epoch_csv, self.EPOCH_CSV_FIELDS, epoch_rows)
-        self._append_csv_rows(self.output_csv, self.CSV_FIELDS, [summary_row])
-        self._register_completed_row(summary_row)
-
-        del model, optimizer, X_train_t, y_train_t, X_val_t, y_val_t
-        tf.keras.backend.clear_session()
-        gc.collect()
-        return summary_row
+            self._append_csv_rows(self.epoch_csv, self.EPOCH_CSV_FIELDS, epoch_rows)
+            self._append_csv_rows(self.output_csv, self.CSV_FIELDS, [summary_row])
+            self._register_completed_row(summary_row)
+            return summary_row
+        finally:
+            del best_model, model, optimizer, X_train_t, y_train_t, X_val_t, y_val_t
+            tf.keras.backend.clear_session()
+            gc.collect()
 
     def _format_val_comparison(self, name: str, ema: float) -> str:
         if name == self.BASELINE_NAME or self._baseline_ema is None:
@@ -1030,7 +1099,9 @@ class ActivationTestbench:
         exact_key = (spec.stage, spec.name, int(spec.seed))
         if exact_key in self._completed_runs:
             row = self._completed_runs[exact_key]
-            if not include_test or int(row.get("test_total", 0)) > 0:
+            if self._row_matches_spec(row, spec) and (
+                not include_test or int(row.get("test_total", 0)) > 0
+            ):
                 ema = float(row["best_val_ema_balanced_f1"])
                 if include_test:
                     tf1 = float(row["test_macro_f1"])
@@ -1050,61 +1121,76 @@ class ActivationTestbench:
         sig_key = (spec.config_signature(), int(spec.seed))
         if sig_key in self._completed_by_sig:
             prior = self._completed_by_sig[sig_key]
-            if (
-                include_test
-                and int(prior.get("test_total", 0)) == 0
-                and sig_key in self._run_dirs_by_sig
-            ):
-                self._run_counter += 1
-                run_id = self._run_counter
-                self._log(
-                    f"\n[RUN {run_id:02d}] {spec.stage} :: {spec.name} (seed={spec.seed}) [test eval on saved weights]"
-                )
-                _, _, _, _, X_test, y_test, _, _ = self._get_seed_arrays(
-                    spec.seed, include_test=True
-                )
-                repo = _ActivationRepository(self._run_dirs_by_sig[sig_key])
-                best_model = repo.loadModel(
-                    activation=spec.activation_arg,
-                    dropout_rate=self.dropout_rate,
-                    in_channels=self._base_preprocess.num_channels(),
-                )
-                test_metrics = self._prep_engine._evaluate_test_set(
-                    best_model, X_test, y_test
-                )
+            if self._row_matches_spec(prior, spec):
+                if (
+                    include_test
+                    and int(prior.get("test_total", 0)) == 0
+                    and sig_key in self._run_dirs_by_sig
+                ):
+                    self._run_counter += 1
+                    run_id = self._run_counter
+                    self._log(
+                        f"\n[RUN {run_id:02d}] {spec.stage} :: {spec.name} (seed={spec.seed}) [test eval on saved weights]"
+                    )
+                    _, _, _, _, X_test, y_test, _, _ = self._get_seed_arrays(
+                        spec.seed, include_test=True
+                    )
+                    repo = _ActivationRepository(self._run_dirs_by_sig[sig_key])
+                    best_model = None
+                    try:
+                        best_model = repo.loadModel(
+                            activation=spec.activation_arg,
+                            dropout_rate=self.dropout_rate,
+                            in_channels=self._base_preprocess.num_channels(),
+                        )
+                        test_metrics = self._prep_engine._evaluate_test_set(
+                            best_model, X_test, y_test
+                        )
+                    finally:
+                        del best_model
+                        tf.keras.backend.clear_session()
+                        gc.collect()
 
-                cloned = dict(prior)
-                cloned["run_id"] = run_id
-                cloned["stage"] = spec.stage
-                cloned["experiment_name"] = spec.name
-                cloned.update(test_metrics)
-                self._append_csv_rows(self.output_csv, self.CSV_FIELDS, [cloned])
-                self._register_completed_row(cloned)
+                    cloned = dict(prior)
+                    cloned["run_id"] = run_id
+                    cloned["stage"] = spec.stage
+                    cloned["experiment_name"] = spec.name
+                    cloned.update(test_metrics)
+                    self._append_csv_rows(self.output_csv, self.CSV_FIELDS, [cloned])
+                    self._register_completed_row(cloned)
 
-                tf1 = float(cloned["test_macro_f1"])
-                cmp_str = self._format_test_comparison(spec.name, int(spec.seed), tf1)
-                self._log(
-                    f"  -> Test F1={tf1:.4f} | min_c={cloned['test_min_class_f1']:.4f} | "
-                    f"MCC={cloned['test_mcc']:.4f} | {cmp_str}"
-                )
-                return cloned
+                    tf1 = float(cloned["test_macro_f1"])
+                    cmp_str = self._format_test_comparison(spec.name, int(spec.seed), tf1)
+                    self._log(
+                        f"  -> Test F1={tf1:.4f} | min_c={cloned['test_min_class_f1']:.4f} | "
+                        f"MCC={cloned['test_mcc']:.4f} | {cmp_str}"
+                    )
+                    return cloned
 
-            if not include_test or int(prior.get("test_total", 0)) > 0:
-                self._run_counter += 1
-                cloned = dict(prior)
-                cloned["run_id"] = self._run_counter
-                cloned["stage"] = spec.stage
-                cloned["experiment_name"] = spec.name
-                self._append_csv_rows(self.output_csv, self.CSV_FIELDS, [cloned])
-                self._register_completed_row(cloned)
+                if not include_test or int(prior.get("test_total", 0)) > 0:
+                    self._run_counter += 1
+                    cloned = dict(prior)
+                    cloned["run_id"] = self._run_counter
+                    cloned["stage"] = spec.stage
+                    cloned["experiment_name"] = spec.name
+                    self._append_csv_rows(self.output_csv, self.CSV_FIELDS, [cloned])
+                    self._register_completed_row(cloned)
 
-                ema = float(cloned["best_val_ema_balanced_f1"])
-                cmp_str = self._format_val_comparison(spec.name, ema)
-                self._log(
-                    f"  [REUSED] {spec.stage}/{spec.name} (s={spec.seed}) -> "
-                    f"f1_ema={ema:.4f} | {cmp_str}"
-                )
-                return cloned
+                    ema = float(cloned["best_val_ema_balanced_f1"])
+                    if include_test:
+                        tf1 = float(cloned["test_macro_f1"])
+                        cmp_str = self._format_test_comparison(spec.name, int(spec.seed), tf1)
+                        self._log(
+                            f"  [REUSED] {spec.stage}/{spec.name} (s={spec.seed}) -> "
+                            f"test_f1={tf1:.4f} | {cmp_str}"
+                        )
+                    else:
+                        cmp_str = self._format_val_comparison(spec.name, ema)
+                        self._log(
+                            f"  [REUSED] {spec.stage}/{spec.name} (s={spec.seed}) -> "
+                            f"f1_ema={ema:.4f} | {cmp_str}"
+                        )
+                    return cloned
 
         self._run_counter += 1
         run_id = self._run_counter
@@ -1170,7 +1256,8 @@ class ActivationTestbench:
         eff_tpc = self._effective_train_per_class.get(
             primary_seed, int(X_tr_p.shape[0] // max(1, len(self._class_order)))
         )
-        eff_train_epoch = int(X_tr_p.shape[0]) * (max(0, self.aug_copies) + 1)
+        use_aug = self.aug_copies > 0 and self.aug_preset.strip().lower() != "none"
+        eff_train_epoch = int(X_tr_p.shape[0]) * ((self.aug_copies + 1) if use_aug else 1)
 
         prep_sig = self._base_preprocess.config_signature()
         self._log(
@@ -1184,7 +1271,7 @@ class ActivationTestbench:
             f"Metrics CSV: {self.output_csv} | Stats CSV: {self.stats_csv}"
         )
         self._log(
-            "\n=== Stage 1: All Individual Activation Functions (1_activations) ==="
+            "\n=== Stage 1: Selected Activation Functions (1_activations) ==="
         )
         stage1_entries: List[tuple[str, str, dict]] = []
         leaderboard: List[tuple[float, str, ActivationSpec]] = []
@@ -1218,7 +1305,9 @@ class ActivationTestbench:
                 base_row = row
 
         assert baseline_spec is not None and base_row is not None
-        self._print_stage_table("Stage 1 All Activations Leaderboard (seed=42)", stage1_entries)
+        self._print_stage_table(
+            f"Stage 1 Activations Leaderboard (seed={primary_seed})", stage1_entries
+        )
 
         ranked_stage1 = sorted(leaderboard, key=lambda x: x[0], reverse=True)
         if self.full_grid:
@@ -1227,11 +1316,11 @@ class ActivationTestbench:
             combo_pool = [name for _, name, _ in ranked_stage1[: self.combo_top_k]]
 
         self._log(
-            f"\n=== Stage 2: All Cross-Stage Combinations (2_combos: "
+            f"\n=== Stage 2: Cross-Stage Combinations (2_combos: "
             f"{len(combo_pool)}×{len(combo_pool)} pool = {combo_pool}) ==="
         )
         stage2_entries: List[tuple[str, str, dict]] = [
-            ("Baseline", self.BASELINE_NAME, base_row)
+            (baseline_spec.family, self.BASELINE_NAME, base_row)
         ]
         seen_sigs = {sp.config_signature() for _, _, sp in leaderboard}
 
@@ -1264,7 +1353,7 @@ class ActivationTestbench:
                 leaderboard.append((ema, combo_name, combo_spec))
 
         self._print_stage_table(
-            "Stage 2 All Combinations vs Baseline Leaderboard (seed=42)",
+            f"Stage 2 Combinations vs Baseline Leaderboard (seed={primary_seed})",
             stage2_entries,
         )
         unique_finalists: List[tuple[str, ActivationSpec]] = [
@@ -1284,6 +1373,7 @@ class ActivationTestbench:
             f"\n=== Stage 3: Multi-Seed Held-Out Test Verification "
             f"({len(unique_finalists)} configs x {len(self.seeds)} seeds) ==="
         )
+        verify_rows: dict[tuple[str, int], dict] = {}
         for label, proto_spec in unique_finalists:
             for s in self.seeds:
                 verify_spec = replace(
@@ -1292,27 +1382,43 @@ class ActivationTestbench:
                     name=label,
                     seed=s,
                 )
-                self._run_or_reuse_spec(verify_spec, include_test=True)
+                try:
+                    verify_rows[(label, int(s))] = self._run_or_reuse_spec(
+                        verify_spec, include_test=True
+                    )
+                except Exception as exc:
+                    self._log(f"  [FAILED] {verify_spec.stage}/{verify_spec.name} (s={s}): {exc!r}")
+                    tf.keras.backend.clear_session()
+                    gc.collect()
 
-        self.run_statistical_analysis(unique_finalists)
+        self.run_statistical_analysis(unique_finalists, verify_rows=verify_rows)
         self._log(
             f"\n=== Activation Testbench Complete in {self._suite_elapsed_str()} ==="
         )
 
     def run_statistical_analysis(
-        self, finalists: List[tuple[str, ActivationSpec]]
+        self,
+        finalists: List[tuple[str, ActivationSpec]],
+        verify_rows: dict[tuple[str, int], dict] | None = None,
     ) -> None:
         if len(self.seeds) < 2:
             self._log("[STATS] Need >= 2 seeds for paired hypothesis tests.")
             return
 
-        by_name_seed: dict[tuple[str, int], dict] = {
-            (row["experiment_name"], int(row["seed"])): row
-            for row in self._completed_runs.values()
-            if row["stage"] == "3_verify"
-        }
+        if verify_rows is not None:
+            by_name_seed = dict(verify_rows)
+        else:
+            by_name_seed = {
+                (row["experiment_name"], int(row["seed"])): row
+                for row in self._completed_runs.values()
+                if row["stage"] == "3_verify"
+            }
 
         base_name = finalists[0][0]
+        if not all((base_name, s) in by_name_seed for s in self.seeds):
+            self._log(f"[STATS] Missing baseline '{base_name}' across all seeds; skipping.")
+            return
+
         base_f1 = np.array(
             [float(by_name_seed[(base_name, s)]["test_macro_f1"]) for s in self.seeds]
         )
@@ -1334,9 +1440,24 @@ class ActivationTestbench:
             "test_mcc_std",
             "mean_train_time_s",
         ]
+        t_crit_table = {
+            2: 12.706,
+            3: 4.303,
+            4: 3.182,
+            5: 2.776,
+            6: 2.571,
+            7: 2.447,
+            8: 2.365,
+            9: 2.306,
+            10: 2.262,
+        }
         stat_rows: List[dict] = []
 
         for label, _ in finalists:
+            if not all((label, s) in by_name_seed for s in self.seeds):
+                self._log(f"[STATS] Skipping '{label}': incomplete seeds.")
+                continue
+
             f1_arr = np.array(
                 [float(by_name_seed[(label, s)]["test_macro_f1"]) for s in self.seeds]
             )
@@ -1372,7 +1493,7 @@ class ActivationTestbench:
                 else:
                     t_stat = mean_diff / max(se, 1e-12)
                     t_pval = float(math.erfc(abs(t_stat) / math.sqrt(2.0)))
-                    t_crit = 4.303 if n == 3 else 1.96
+                    t_crit = t_crit_table.get(n, 1.96)
                     w_pval = t_pval
                 ci_lo = mean_diff - t_crit * se
                 ci_hi = mean_diff + t_crit * se
@@ -1397,7 +1518,10 @@ class ActivationTestbench:
                 }
             )
 
-        max_mean_f1 = max(r["test_f1_mean"] for r in stat_rows) if stat_rows else 0.0
+        if not stat_rows:
+            return
+
+        max_mean_f1 = max(r["test_f1_mean"] for r in stat_rows)
         for r in stat_rows:
             r["delta_f1_vs_max"] = round(r["test_f1_mean"] - max_mean_f1, 6)
 
@@ -1437,26 +1561,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stats-output", type=str, default=None)
     parser.add_argument("--work-dir", type=str, default="results/testbench_activation_runs")
     parser.add_argument("--train-per-class", type=int, default=150)
-    parser.add_argument("--val-total", type=int, default=400)
+    parser.add_argument("--val-total", type=int, default=1120)
     parser.add_argument(
         "--all-data",
         action="store_true",
-        help="Use all available per-class training samples with aug_copies=8",
+        help="Use all available per-class training samples",
     )
     parser.add_argument("--input-size", type=int, default=128)
-    parser.add_argument("--aug-copies", type=int, default=8)
-    parser.add_argument("--denoise", type=str, default="median")
+    parser.add_argument("--aug-copies", type=int, default=2)
+    parser.add_argument("--denoise", type=str, default="none")
     parser.add_argument("--intensity-norm", type=str, default="none")
-    parser.add_argument("--contrast", type=str, default="CLAHE_2.0_8")
+    parser.add_argument("--contrast", type=str, default="none")
     parser.add_argument("--edge-filter", type=str, default="none")
     parser.add_argument("--feature-channels", type=str, default="none")
-    parser.add_argument("--epochs", type=int, default=35)
+    parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--dropout", type=float, default=0.2)
-    parser.add_argument("--patience", type=int, default=6)
-    parser.add_argument("--combo-top-k", type=int, default=20)
+    parser.add_argument("--dropout", type=float, default=0.25)
+    parser.add_argument("--patience", type=int, default=10)
+    parser.add_argument("--combo-top-k", type=int, default=11)
     parser.add_argument(
         "--full-grid",
         action="store_true",

@@ -1,16 +1,19 @@
-import keras
-from keras import layers
+from tensorflow import keras
+from tensorflow.keras import layers
 
 
 class ConvBlock(layers.Layer):
     def __init__(self, filters: int, kernelSize: int = 3, poolSize: int = 2, l2: float = 0.0):
         super().__init__()
+        if l2 < 0:
+            raise ValueError(f"l2 must be non-negative, got {l2}.")
         self.kernelSize = kernelSize
         self.poolSize = poolSize
         self._convolution = layers.Conv2D(
             filters,
             kernelSize,
             padding="same",
+            use_bias=False,
             kernel_initializer=keras.initializers.HeNormal(),
             kernel_regularizer=keras.regularizers.l2(l2 / 2.0) if l2 > 0 else None,
         )

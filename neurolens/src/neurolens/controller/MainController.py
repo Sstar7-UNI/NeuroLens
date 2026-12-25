@@ -45,6 +45,8 @@ class MainController:
         self._previewer = None
         self._selectedRepository = None
         self._preprocessingSteps = []
+        self._trainedSeed: int | None = None
+        self._trainedPreprocessingSteps: list[dict] | None = None
 
     def loadDataset(self, datasetPath: str) -> None:
         if not isinstance(datasetPath, str) or not datasetPath.strip():
@@ -163,18 +165,19 @@ class MainController:
             raise ValueError("Training set is empty.")
         if not split.getValidationSet():
             raise ValueError("Validation set is empty.")
-        if config.batchSize == 0:
-            config.batchSize = len(trainingSamples)
         if config.batchSize <= 0:
-            raise ValueError("Batch size must be positive.")
+            raise ValueError("Batch size must be positive (full-batch mode disabled).")
         modelConfig = self._selectedRepository.loadConfig()
         preprocessor = ImagePreprocessor(
             modelConfig.inputWidth,
             modelConfig.inputHeight,
             pipeline=self._buildPreprocessingOperators(self._preprocessingSteps)
         )
-        learner = Learner(config,modelConfig,preprocessor,self._selectedRepository)
-        return learner.train(split)
+        learner = Learner(config, modelConfig, preprocessor, self._selectedRepository)
+        report = learner.train(split)
+        self._trainedSeed = config.seed
+        self._trainedPreprocessingSteps = [dict(step) for step in self._preprocessingSteps]
+        return report
 
     def selectPreprocessing(self, steps: list[dict]) -> None:
         if not isinstance(steps, list):
@@ -220,7 +223,13 @@ class MainController:
             raise ValueError("Load a dataset before evaluation.")
         if self._selectedRepository is None:
             raise ValueError("Select a model before evaluation.")
-        split = self._datasetManager.createSplits(self._datasetManifest, 42)
+        if (
+                self._trainedPreprocessingSteps is not None
+                and self._preprocessingSteps != self._trainedPreprocessingSteps
+        ):
+            raise ValueError("Selected preprocessing steps do not match the trained model.")
+        seed = self._trainedSeed if self._trainedSeed is not None else 42
+        split = self._datasetManager.createSplits(self._datasetManifest, seed)
         if not split.getTestSet():
             raise ValueError("Test set is empty.")
         modelConfig = self._selectedRepository.loadConfig()
@@ -237,6 +246,11 @@ class MainController:
             raise ValueError("Select a model before classification.")
         if not self.validateInput(imagePath):
             raise ValueError("Invalid image.")
+        if (
+                self._trainedPreprocessingSteps is not None
+                and self._preprocessingSteps != self._trainedPreprocessingSteps
+        ):
+            raise ValueError("Selected preprocessing steps do not match the trained model.")
         modelConfig = self._selectedRepository.loadConfig()
         preprocessor = ImagePreprocessor(
             modelConfig.inputWidth,
