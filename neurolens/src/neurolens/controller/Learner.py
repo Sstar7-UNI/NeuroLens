@@ -1,4 +1,3 @@
-from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 import time
@@ -11,11 +10,10 @@ from neurolens.controller import TrainingConfig
 from neurolens.data_storage import ModelConfig
 from neurolens.data_storage.ModelRepository import ModelRepository
 from neurolens.network.CNNClassifier import CNNClassifier
-from neurolens.preprocessing.AugmentedBatchGenerator import AugmentedBatchGenerator
 from neurolens.preprocessing.ImagePreprocessor import ImagePreprocessor
 from neurolens.results.TrainingReport import TrainingReport
 
-SHUFFLE_BUFFER = 1024
+SHUFFLE_BUFFER = 4480
 BALANCE_MACRO_WEIGHT = 0.70
 BALANCE_MIN_WEIGHT = 0.30
 
@@ -45,6 +43,7 @@ class EmaBalancedF1(keras.callbacks.Callback):
         self,
         validationDataset,
         classCount: int,
+        lossFn,
         alpha: float = 0.4,
         macroWeight: float = BALANCE_MACRO_WEIGHT,
         minWeight: float = BALANCE_MIN_WEIGHT,
@@ -52,63 +51,41 @@ class EmaBalancedF1(keras.callbacks.Callback):
         super().__init__()
         self._dataset = validationDataset
         self._classCount = classCount
+        self._lossFn=lossFn
         self._alpha = alpha
         self._macroWeight = macroWeight
         self._minWeight = minWeight
-        self._labels = None
         self._ema = None
 
     def on_train_begin(self, logs=None):
         self._ema = None
-        self._labels = np.concatenate(
-            [
-                np.argmax(labels.numpy(), axis=1)
-                for _, labels in self._dataset
-            ]
-        )
 
     def on_epoch_end(self, epoch, logs=None):
         if logs is None:
             return
 
-        predictions = np.argmax(
-            self.model.predict(self._dataset, verbose=1),
-            axis=1,
+        allLogits = []
+        allOneHot = []
+        for batchImages, batchLabels in self._dataset:
+            allLogits.append(self.model(batchImages, training=False).numpy())
+            allOneHot.append(batchLabels.numpy())
+
+        logits = np.concatenate(allLogits, axis=0)
+        oneHotLabels = np.concatenate(allOneHot, axis=0)
+        labels = np.argmax(oneHotLabels, axis=1)
+        predictions = np.argmax(logits,axis=1)
+        logs["val_loss"] = float(
+            self._lossFn(oneHotLabels, logits).numpy()
         )
 
         matrix = np.zeros(
             (self._classCount, self._classCount),
             dtype=np.int64,
         )
-        np.add.at(matrix, (self._labels, predictions), 1)
-
-        tp = np.diag(matrix).astype(np.float64)
-        fp = matrix.sum(axis=0) - tp
-        fn = matrix.sum(axis=1) - tp
-        denominator = 2.0 * tp + fp + fn
-        perClass = np.divide(
-            2.0 * tp,
-            denominator,
-            out=np.zeros_like(tp),
-            where=denominator > 0.0,
-        )
-
-        balanced = (
-            self._macroWeight * float(np.mean(perClass))
-            + self._minWeight * float(np.min(perClass))
-        )
-
-        if self._ema is None:
-            self._ema = balanced
-        else:
-            self._ema = (
-                self._alpha * balanced
-                + (1.0 - self._alpha) * self._ema
-            )
-
+        np.add.at(matrix, (labels, predictions), 1)
+        logs["val_macro_f1"] = float(np.mean(perClass))
         logs["val_min_class_f1"] = float(np.min(perClass))
         logs["val_ema_balanced_f1"] = float(self._ema)
-
 
 class Learner:
     def __init__(
@@ -122,10 +99,6 @@ class Learner:
         self._modelConfig = modelConfig
         self._preprocessor = preprocessor
         self._repository = repository
-        self._generator = AugmentedBatchGenerator(
-            config.augmentation,
-            preprocessor,
-        )
         self._timer = EpochTimer()
         self._model = None
         self._on_phase = None
@@ -140,6 +113,22 @@ class Learner:
         keras.utils.set_random_seed(cfg.seed)
         trainSamples = split.getTrainingSet()
         validationSamples = split.getValidationSet()
+        if not trainSamples or not validationSamples:
+            raise ValueError("Training and validation splits must both be non-empty")
+
+        trainPaths = {os.path.realpath(r.imagePath) for r in trainSamples}
+        valPaths = {os.path.realpath(r.imagePath) for r in validationSamples}
+        overlap = trainPaths & valPaths
+        if overlap:
+            raise ValueError(f"Train/val path overlap detected: {len(overlap)} files")
+
+        getTest = getattr(split, "getTestSet", None)
+        if callable(getTest):
+            testPaths = {os.path.realpath(r.imagePath) for r in (getTest() or [])}
+            testOverlap = (trainPaths | valPaths) & testPaths
+            if testOverlap:
+                raise ValueError(f"Test set leaked into train/val: {len(testOverlap)} files")
+
         nTrain = len(trainSamples)
         nVal = len(validationSamples)
         batchSize = cfg.batchSize
@@ -179,9 +168,11 @@ class Learner:
             dropoutRate=cfg.dropoutRate,
             l2=l2
         )
+        lossFn = self.buildLoss()
+        totalSteps = cfg.epochs * stepsPerEpoch
         model.compile(
-            optimizer=self.buildOptimizer(),
-            loss=self.buildLoss(),
+            optimizer=self.buildOptimizer(totalSteps),
+            loss=lossFn,
             steps_per_execution=16,
             metrics=[
                 keras.metrics.F1Score(
@@ -198,6 +189,7 @@ class Learner:
             EmaBalancedF1(
                 validationDataset,
                 len(TumorClass),
+                lossFn=lossFn,
                 alpha=cfg.emaAlpha,
             ),
             self.buildEarlyStopping(),
@@ -213,7 +205,6 @@ class Learner:
         t_fit = time.perf_counter()
         history = model.fit(
             trainDataset,
-            validation_data=validationDataset,
             epochs=cfg.epochs,
             callbacks=callbacks,
             class_weight=classWeights,
@@ -225,73 +216,32 @@ class Learner:
             duration_s=time.perf_counter() - t_fit,
             epochs_completed=len(history.history["loss"]),
         )
+        report = self.toReport(history)
         self._model = model
-        self._modelConfig.epochsTrained = len(history.history["loss"])
+        self._modelConfig.epochsTrained = report.bestEpoch + 1
         self._modelConfig.parameterCount = int(model.count_params())
         self._modelConfig.normalizationMean = self._normalizationMean()
         self._modelConfig.normalizationStd = self._normalizationStd()
         self._repository.saveConfig(self._modelConfig)
-        return self.toReport(history)
+        return report
 
-    def buildTrainingDataset(self, samples):
-        if self._config.useAugmentation:
-            copies = self._config.augmentation.copiesPerImage
-            base_imgs = [self._preprocessor.preprocess(r.imagePath) for r in samples]
-            base_labels = [int(r.label) for r in samples]
 
-            workers = 1
-            if workers > 1 and len(base_imgs) >= 32:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    aug_groups = list(
-                        pool.map(
-                            lambda img: self._preprocessor.augment(img, copies),
-                            base_imgs,
-                        )
-                    )
-            else:
-                aug_groups = [
-                    self._preprocessor.augment(img, copies) for img in base_imgs
-                ]
-
-            all_imgs = list(base_imgs)
-            all_labels = list(base_labels)
-            for lbl, aug_list in zip(base_labels, aug_groups):
-                all_imgs.extend(aug_list)
-                all_labels.extend([lbl] * len(aug_list))
-
-            allImages = tf.stack(all_imgs, axis=0)
-            allLabels = tf.one_hot(all_labels, len(TumorClass))
-            dataset = tf.data.Dataset.from_tensor_slices(
-                (allImages, allLabels)
-            )
-            shuffleBuffer = int(allImages.shape[0])
-        else:
-            dataset = self._preprocessor.buildDataset(samples).cache()
-            shuffleBuffer = max(len(samples), SHUFFLE_BUFFER)
-
-        dataset = dataset.shuffle(
-            shuffleBuffer,
-            seed=self._config.seed,
-            reshuffle_each_iteration=True,
+    def buildOptimizer(self, totalSteps: int):
+        schedule = keras.optimizers.schedules.CosineDecay(
+            initial_learning_rate=self._config.learningRate,
+            decay_steps=max(totalSteps, 1),
+            alpha=0.01,
         )
-        dataset = dataset.batch(self._config.batchSize)
-
-        options = tf.data.Options()
-        options.experimental_deterministic = False
-        dataset = dataset.with_options(options)
-        dataset = dataset.prefetch(tf.data.AUTOTUNE)
-
-        return dataset
-
-    def buildOptimizer(self):
         if self._config.decoupledDecay:
-            return keras.optimizers.Adam(
-                learning_rate=self._config.learningRate,
+            return keras.optimizers.AdamW(
+                learning_rate=schedule,
                 weight_decay=self._config.weightDecay,
+                clipnorm=1.0,
             )
 
         return keras.optimizers.Adam(
-            learning_rate=self._config.learningRate
+            learning_rate=schedule,
+            clipnorm=1.0,
         )
 
     def buildLoss(self):
@@ -303,8 +253,9 @@ class Learner:
         return keras.callbacks.EarlyStopping(
             monitor="val_ema_balanced_f1",
             mode="max",
-            min_delta=1e-5,
+            min_delta=0.0,
             patience=self._config.patience,
+            start_from_epoch=10,
             restore_best_weights=True,
         )
 
@@ -428,6 +379,8 @@ class Learner:
             self._preprocessor.normalization.mean,
             [-1],
         )
+        if int(tf.size(flat).numpy()) != 1:
+            raise ValueError("Scalar ModelConfig mean cannot store multi-channel stats.")
 
         return float(flat[0].numpy())
 
@@ -436,15 +389,16 @@ class Learner:
             self._preprocessor.normalization.variance,
             [-1],
         )
+        if int(tf.size(flat).numpy()) != 1:
+            raise ValueError("Scalar ModelConfig std cannot store multi-channel stats.")
+
         variance = float(flat[0].numpy())
         return math.sqrt(max(variance, keras.backend.epsilon()))
 
     def buildTrainingSource(self, samples) -> tf.data.Dataset:
         paths = [record.imagePath for record in samples]
         labels = [int(record.label) for record in samples]
-        dataset = tf.data.Dataset.from_tensor_slices((paths, labels))
-        dataset = dataset.shuffle(buffer_size=len(samples),seed=self._config.seed,reshuffle_each_iteration=True)
-        return dataset
+        return tf.data.Dataset.from_tensor_slices((paths, labels))
 
     def decodeTrainingSource(self, dataset: tf.data.Dataset) -> tf.data.Dataset:
         new_dataset = dataset.map(lambda path, label: (self._preprocessor.decode(path), label),
@@ -466,6 +420,12 @@ class Learner:
         dataset = self.decodeTrainingSource(dataset)
         dataset = self.applyTrainingOperators(dataset)
         dataset = self.normalizeTrainingSource(dataset)
+        dataset = dataset.cache()
+        dataset = dataset.shuffle(
+            buffer_size=len(samples),
+            seed=self._config.seed,
+            reshuffle_each_iteration=True,
+        )
         return dataset
 
     def expandTrainingBatch(self, images: tf.Tensor, labels: tf.Tensor, copyIndex: tf.Tensor):
@@ -491,10 +451,16 @@ class Learner:
         dataset = dataset.unbatch()
         return dataset
 
-    def shuffleTrainingExamples(self, dataset: tf.data.Dataset) -> tf.data.Dataset:
-        dataset = dataset.shuffle(buffer_size= 1024, seed=self._config.seed,
-                                  reshuffle_each_iteration=True)
-        return dataset
+    def shuffleTrainingExamples(
+        self,
+        dataset: tf.data.Dataset,
+        bufferSize: int = SHUFFLE_BUFFER,
+    ) -> tf.data.Dataset:
+        return dataset.shuffle(
+            buffer_size=max(bufferSize, 1),
+            seed=self._config.seed + 1,
+            reshuffle_each_iteration=True,
+        )
 
     def batchTrainingExamples(self, dataset: tf.data.Dataset) -> tf.data.Dataset:
         dataset = dataset.batch(self._config.batchSize, drop_remainder=False)
@@ -505,13 +471,16 @@ class Learner:
         return dataset
 
     def buildOptimizedTrainingDataset(self, samples) -> tf.data.Dataset:
+        cfg = self._config
+        copiesPerImage = cfg.augmentation.copiesPerImage if cfg.useAugmentation else 0
+        examplesPerEpoch = len(samples) * (1 + copiesPerImage)
         dataset = self.buildAugmentedTrainingBlocks(samples)
         dataset = self.unbatchTrainingBlocks(dataset)
-        dataset = self.shuffleTrainingExamples(dataset)
+        dataset = self.shuffleTrainingExamples(dataset, bufferSize=examplesPerEpoch)
         dataset = dataset.map(
-            lambda image, label: (image,tf.one_hot(label, 4)),
+            lambda image, label: (image, tf.one_hot(label, len(TumorClass))),
             num_parallel_calls=1,
-            deterministic=True
+            deterministic=True,
         )
         dataset = self.batchTrainingExamples(dataset)
         dataset = self.prefetchTrainingBatches(dataset)
