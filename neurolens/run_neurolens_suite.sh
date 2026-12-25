@@ -2,6 +2,11 @@
 set -euo pipefail
 
 # ==============================================================================
+# Script Directory & Path Resolution
+# ==============================================================================
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ==============================================================================
 # Environment Detection: Google Colab vs. Windows vs. Local Linux
 # ==============================================================================
 IS_COLAB=0
@@ -25,13 +30,15 @@ if [[ "${IS_COLAB}" -eq 1 ]]; then
     DEFAULT_PROJECT_ROOT="/content/NeuroLens"
     [[ ! -d "${DEFAULT_PROJECT_ROOT}" ]] && DEFAULT_PROJECT_ROOT="$(pwd)"
 elif [[ "${IS_WINDOWS}" -eq 1 ]]; then
-    DEFAULT_PROJECT_ROOT="$(pwd)"
-    if [[ -d "${USERPROFILE:-}/PycharmProjects/NeuroLens" ]]; then
+    DEFAULT_PROJECT_ROOT="${SCRIPT_DIR}"
+    if [[ ! -d "${DEFAULT_PROJECT_ROOT}/data" && -d "${USERPROFILE:-}/PycharmProjects/NeuroLens" ]]; then
         DEFAULT_PROJECT_ROOT="${USERPROFILE}/PycharmProjects/NeuroLens"
     fi
 else
     DEFAULT_PROJECT_ROOT="/home/marius/PycharmProjects/NeuroLens"
-    [[ ! -d "${DEFAULT_PROJECT_ROOT}" ]] && DEFAULT_PROJECT_ROOT="$(pwd)"
+    if [[ -d "${SCRIPT_DIR}/src/neurolens" ]]; then
+        DEFAULT_PROJECT_ROOT="${SCRIPT_DIR}"
+    fi
 fi
 
 # ==============================================================================
@@ -39,16 +46,56 @@ fi
 # ==============================================================================
 PROJECT_ROOT="${PROJECT_ROOT:-${DEFAULT_PROJECT_ROOT}}"
 DATASET_DIR="${DATASET_DIR:-${PROJECT_ROOT}/neurolens/data/images}"
+if [[ ! -d "${DATASET_DIR}" && -d "${SCRIPT_DIR}/data/images" ]]; then
+    DATASET_DIR="${SCRIPT_DIR}/data/images"
+fi
 TESTING_DIR="${TESTING_DIR:-${DATASET_DIR}/Testing}"
 RESULTS_DIR="${RESULTS_DIR:-${PROJECT_ROOT}/results}"
 
-FILTER_TB="${FILTER_TB:-Testbench_2.py}"
-PLOT_FILTER_TB="${PLOT_FILTER_TB:-plot_testbench.py}"
-ACT_TB="${ACT_TB:-ActivationTestbench_2.py}"
-PLOT_ACT_TB="${PLOT_ACT_TB:-plot_activation_testbench.py}"
+SRC_ROOT="${SCRIPT_DIR}/src"
+[[ -d "${SRC_ROOT}" ]] || SRC_ROOT="${PROJECT_ROOT}/neurolens/src"
 
+resolve_script() {
+    local name="$1"
+    local hit=""
+    for candidate in \
+        "${name}" \
+        "${SCRIPT_DIR}/${name}" \
+        "${SRC_ROOT}/neurolens/${name}" \
+        "${SRC_ROOT}/neurolens/evaluation/${name}" \
+        "${PROJECT_ROOT}/${name}" \
+        "${PROJECT_ROOT}/neurolens/${name}" \
+        "${PROJECT_ROOT}/neurolens/src/neurolens/${name}" \
+        "${PROJECT_ROOT}/neurolens/src/neurolens/evaluation/${name}"
+    do
+        if [[ -f "${candidate}" ]]; then
+            echo "${candidate}"
+            return 0
+        fi
+    done
+    hit="$(find "${PROJECT_ROOT}" -iname "${name}" -print -quit 2>/dev/null || true)"
+    if [[ -n "${hit}" ]]; then
+        echo "${hit}"
+        return 0
+    fi
+    echo "[ERROR] Missing script: ${name}" >&2
+    exit 1
+}
+
+FILTER_TB="$(resolve_script "${FILTER_TB:-Testbench.py}")"
+PLOT_FILTER_TB="$(resolve_script "${PLOT_FILTER_TB:-plot_testbench.py}")"
+ACT_TB="$(resolve_script "${ACT_TB:-ActivationTestbench.py}")"
+PLOT_ACT_TB="$(resolve_script "${PLOT_ACT_TB:-plot_activation_testbench.py}")"
+
+# Preserve active virtualenv Python before sudo
 if [[ -z "${PYTHON_BIN:-}" ]]; then
-    if [[ "${IS_WINDOWS}" -eq 1 ]] && command -v python >/dev/null 2>&1; then
+    if [[ -n "${VIRTUAL_ENV:-}" && -x "${VIRTUAL_ENV}/bin/python" ]]; then
+        PYTHON_BIN="${VIRTUAL_ENV}/bin/python"
+    elif [[ -x "${SCRIPT_DIR}/../.venv/bin/python" ]]; then
+        PYTHON_BIN="${SCRIPT_DIR}/../.venv/bin/python"
+    elif [[ -x "${PROJECT_ROOT}/.venv/bin/python" ]]; then
+        PYTHON_BIN="${PROJECT_ROOT}/.venv/bin/python"
+    elif [[ "${IS_WINDOWS}" -eq 1 ]] && command -v python >/dev/null 2>&1; then
         PYTHON_BIN="python"
     elif command -v python3 >/dev/null 2>&1; then
         PYTHON_BIN="python3"
@@ -107,6 +154,8 @@ trap cleanup EXIT INT TERM
 echo "================================================================="
 echo "Environment          : ${ENV_NAME}"
 echo "Python Binary        : ${PYTHON_BIN}"
+echo "Script Dir           : ${SCRIPT_DIR}"
+echo "Src Root             : ${SRC_ROOT}"
 echo "Hardware Detection & Compatibility Checks"
 echo "================================================================="
 
@@ -203,19 +252,23 @@ export TF_FORCE_GPU_ALLOW_GROWTH="false"
 export TF_GPU_ALLOCATOR="cuda_malloc_async"
 export CUDA_DEVICE_ORDER="PCI_BUS_ID"
 
-# Throughput & fusion optimizations
+# Throughput & fusion optimizations (set USE_XLA=0 if 4GB VRAM hits compile/OOM issues)
+USE_XLA="${USE_XLA:-1}"
 export TF_CUDNN_USE_AUTOTUNE="1"
 export TF_CUDNN_DETERMINISTIC="0"
 export NVIDIA_TF32_OVERRIDE="1"
-export TF_XLA_FLAGS="--tf_xla_auto_jit=2 --tf_xla_cpu_global_jit"
+if [[ "${USE_XLA}" -eq 1 ]]; then
+    export TF_XLA_FLAGS="--tf_xla_auto_jit=2 --tf_xla_cpu_global_jit"
+fi
 export TF_GPU_THREAD_MODE="gpu_private"
 export TF_GPU_THREAD_COUNT="2"
 export TF_CPP_MIN_LOG_LEVEL="2"
 
+VENV_BIN_DIR="$(dirname "${PYTHON_BIN}")"
 if [[ "${IS_WINDOWS}" -eq 1 ]]; then
-    export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+;${PYTHONPATH}}"
+    export PYTHONPATH="${SRC_ROOT};${SCRIPT_DIR};${PROJECT_ROOT}${PYTHONPATH:+;${PYTHONPATH}}"
 else
-    export PYTHONPATH="${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+    export PYTHONPATH="${SRC_ROOT}:${SCRIPT_DIR}:${PROJECT_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 fi
 
 # Verify Python + TensorFlow sees CPU/GPU properly
@@ -229,16 +282,38 @@ print(f"TF Visible CPUs      : {len(cpus)}")
 print(f"TF Visible GPUs      : {len(gpus)} -> {[g.name for g in gpus]}")
 PY
 
-# Wrap Python runs with high CPU & I/O priority when sudo is available
+# Explicitly pass PYTHONPATH, TF vars, and .venv PATH inside sudo env
 RUN_PREFIX=()
 if [[ "${HAS_SUDO}" -eq 1 ]]; then
-    RUN_PREFIX=(sudo -E nice -n -10 ionice -c 2 -n 0)
+    RUN_PREFIX=(
+        sudo -E env
+        "PATH=${VENV_BIN_DIR}:${PATH}"
+        "PYTHONPATH=${PYTHONPATH}"
+        "OMP_NUM_THREADS=${OMP_NUM_THREADS}"
+        "OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS}"
+        "MKL_NUM_THREADS=${MKL_NUM_THREADS}"
+        "NUMEXPR_NUM_THREADS=${NUMEXPR_NUM_THREADS}"
+        "TF_NUM_INTEROP_THREADS=${TF_NUM_INTEROP_THREADS}"
+        "TF_NUM_INTRAOP_THREADS=${TF_NUM_INTRAOP_THREADS}"
+        "TF_ENABLE_ONEDNN_OPTS=${TF_ENABLE_ONEDNN_OPTS}"
+        "TF_FORCE_GPU_ALLOW_GROWTH=${TF_FORCE_GPU_ALLOW_GROWTH}"
+        "TF_GPU_ALLOCATOR=${TF_GPU_ALLOCATOR}"
+        "CUDA_DEVICE_ORDER=${CUDA_DEVICE_ORDER}"
+        "TF_CUDNN_USE_AUTOTUNE=${TF_CUDNN_USE_AUTOTUNE}"
+        "TF_CUDNN_DETERMINISTIC=${TF_CUDNN_DETERMINISTIC}"
+        "NVIDIA_TF32_OVERRIDE=${NVIDIA_TF32_OVERRIDE}"
+        "TF_XLA_FLAGS=${TF_XLA_FLAGS:-}"
+        "TF_GPU_THREAD_MODE=${TF_GPU_THREAD_MODE}"
+        "TF_GPU_THREAD_COUNT=${TF_GPU_THREAD_COUNT}"
+        "TF_CPP_MIN_LOG_LEVEL=${TF_CPP_MIN_LOG_LEVEL}"
+        nice -n -10 ionice -c 2 -n 0
+    )
 fi
 
 # ==============================================================================
 # Experiment Hyperparameters
 # ==============================================================================
-BATCH_SIZE="${BATCH_SIZE:-64}"   # Override e.g. BATCH_SIZE=128 ./run_neurolens_suite.sh
+BATCH_SIZE="${BATCH_SIZE:-64}"
 EPOCHS=60
 PATIENCE=10
 LR=0.001
@@ -246,7 +321,7 @@ WEIGHT_DECAY=0.0001
 DROPOUT=0.25
 AUG_COPIES=8
 INPUT_SIZE=128
-VAL_TOTAL=1120                   # 20% of 5600 images (4480 train + 1120 val)
+VAL_TOTAL=1120
 SEEDS=(42 100 2026)
 
 FILTER_METRICS="${RESULTS_DIR}/testbench_filters_metrics.csv"
@@ -272,97 +347,111 @@ fi
 echo "================================================================="
 echo "NeuroLens Sequential Testbench Suite (${ENV_NAME})"
 echo "Project Root : ${PROJECT_ROOT}"
+echo "Filter TB    : ${FILTER_TB}"
+echo "Act TB       : ${ACT_TB}"
 echo "Dataset Dir  : ${DATASET_DIR}"
 echo "Testing Dir  : ${TESTING_DIR}"
 echo "CPU Workers  : ${NUM_CPUS}"
-echo "GPU Active   : ${GPU_AVAILABLE}"
+echo "GPU Active   : ${GPU_AVAILABLE} (XLA=${USE_XLA})"
 echo "Epochs/Batch : ${EPOCHS} / ${BATCH_SIZE} | Patience: ${PATIENCE}"
 echo "Aug Copies   : ${AUG_COPIES} | Dropout: ${DROPOUT}"
 echo "================================================================="
 
 # ------------------------------------------------------------------------------
-# 1. Run Filter Ablation & Combination Testbench (Testbench_2.py)
+# 1. Run Filter Ablation & Combination Testbench (neurolens.evaluation.Testbench)
 # ------------------------------------------------------------------------------
 echo ""
-echo "[1/4] Running ${FILTER_TB}..."
-"${RUN_PREFIX[@]}" "${PYTHON_BIN}" "${FILTER_TB}" \
-    --dataset "${DATASET_DIR}" \
-    --output "${FILTER_METRICS}" \
-    --epoch-output "${FILTER_EPOCHS}" \
-    --stats-output "${FILTER_STATS}" \
-    --work-dir "${FILTER_WORK}" \
-    --all-data \
-    --val-total "${VAL_TOTAL}" \
-    --input-size "${INPUT_SIZE}" \
-    --aug-copies "${AUG_COPIES}" \
-    --aug-preset "mri_full" \
-    --crop-to-brain \
-    --n4-bias \
-    --foreground-zscore \
-    --epochs "${EPOCHS}" \
-    --batch-size "${BATCH_SIZE}" \
-    --lr "${LR}" \
-    --weight-decay "${WEIGHT_DECAY}" \
-    --dropout "${DROPOUT}" \
-    --patience "${PATIENCE}" \
-    --verify-top-k 4 \
-    --seeds "${SEEDS[@]}" \
-    --workers "${NUM_CPUS}" \
-    --verbose 1
+echo "[1/4] Running neurolens.evaluation.Testbench (${FILTER_TB})..."
+(
+    cd "${SRC_ROOT}"
+    "${RUN_PREFIX[@]}" "${PYTHON_BIN}" -m neurolens.evaluation.Testbench \
+        --dataset "${DATASET_DIR}" \
+        --output "${FILTER_METRICS}" \
+        --epoch-output "${FILTER_EPOCHS}" \
+        --stats-output "${FILTER_STATS}" \
+        --work-dir "${FILTER_WORK}" \
+        --all-data \
+        --val-total "${VAL_TOTAL}" \
+        --input-size "${INPUT_SIZE}" \
+        --aug-copies "${AUG_COPIES}" \
+        --aug-preset "mri_full" \
+        --crop-to-brain \
+        --n4-bias \
+        --foreground-zscore \
+        --epochs "${EPOCHS}" \
+        --batch-size "${BATCH_SIZE}" \
+        --lr "${LR}" \
+        --weight-decay "${WEIGHT_DECAY}" \
+        --dropout "${DROPOUT}" \
+        --patience "${PATIENCE}" \
+        --verify-top-k 4 \
+        --seeds "${SEEDS[@]}" \
+        --workers "${NUM_CPUS}" \
+        --verbose 1
+)
 
 # ------------------------------------------------------------------------------
-# 2. Plot Filter Testbench Results (plot_testbench.py)
+# 2. Plot Filter Testbench Results (neurolens.plot_testbench)
 # ------------------------------------------------------------------------------
 echo ""
-echo "[2/4] Running ${PLOT_FILTER_TB}..."
-"${RUN_PREFIX[@]}" "${PYTHON_BIN}" "${PLOT_FILTER_TB}" \
-    --metrics "${FILTER_METRICS}" \
-    --epochs "${FILTER_EPOCHS}" \
-    --stats "${FILTER_STATS}" \
-    --dataset "${DATASET_DIR}" \
-    --output-dir "${FILTER_PLOTS}"
+echo "[2/4] Running neurolens.plot_testbench (${PLOT_FILTER_TB})..."
+(
+    cd "${SRC_ROOT}"
+    "${RUN_PREFIX[@]}" "${PYTHON_BIN}" -m neurolens.plot_testbench \
+        --metrics "${FILTER_METRICS}" \
+        --epochs "${FILTER_EPOCHS}" \
+        --stats "${FILTER_STATS}" \
+        --dataset "${DATASET_DIR}" \
+        --output-dir "${FILTER_PLOTS}"
+)
 
 # ------------------------------------------------------------------------------
-# 3. Run Activation & Combination Testbench (ActivationTestbench_2.py)
+# 3. Run Activation & Combination Testbench (neurolens.evaluation.ActivationTestbench)
 # ------------------------------------------------------------------------------
 echo ""
-echo "[3/4] Running ${ACT_TB}..."
-"${RUN_PREFIX[@]}" "${PYTHON_BIN}" "${ACT_TB}" \
-    --dataset "${DATASET_DIR}" \
-    --output "${ACT_METRICS}" \
-    --epoch-output "${ACT_EPOCHS}" \
-    --stats-output "${ACT_STATS}" \
-    --work-dir "${ACT_WORK}" \
-    --all-data \
-    --val-total "${VAL_TOTAL}" \
-    --input-size "${INPUT_SIZE}" \
-    --aug-copies "${AUG_COPIES}" \
-    --epochs "${EPOCHS}" \
-    --batch-size "${BATCH_SIZE}" \
-    --lr "${LR}" \
-    --weight-decay "${WEIGHT_DECAY}" \
-    --dropout "${DROPOUT}" \
-    --patience "${PATIENCE}" \
-    --combo-top-k 11 \
-    --full-grid \
-    --seeds "${SEEDS[@]}" \
-    --workers "${NUM_CPUS}" \
-    --verbose 1
+echo "[3/4] Running neurolens.evaluation.ActivationTestbench (${ACT_TB})..."
+(
+    cd "${SRC_ROOT}"
+    "${RUN_PREFIX[@]}" "${PYTHON_BIN}" -m neurolens.evaluation.ActivationTestbench \
+        --dataset "${DATASET_DIR}" \
+        --output "${ACT_METRICS}" \
+        --epoch-output "${ACT_EPOCHS}" \
+        --stats-output "${ACT_STATS}" \
+        --work-dir "${ACT_WORK}" \
+        --all-data \
+        --val-total "${VAL_TOTAL}" \
+        --input-size "${INPUT_SIZE}" \
+        --aug-copies "${AUG_COPIES}" \
+        --epochs "${EPOCHS}" \
+        --batch-size "${BATCH_SIZE}" \
+        --lr "${LR}" \
+        --weight-decay "${WEIGHT_DECAY}" \
+        --dropout "${DROPOUT}" \
+        --patience "${PATIENCE}" \
+        --combo-top-k 11 \
+        --full-grid \
+        --seeds "${SEEDS[@]}" \
+        --workers "${NUM_CPUS}" \
+        --verbose 1
+)
 
 # ------------------------------------------------------------------------------
-# 4. Plot Activation Testbench Results (plot_activation_testbench.py)
+# 4. Plot Activation Testbench Results (neurolens.plot_activation_testbench)
 # ------------------------------------------------------------------------------
 echo ""
-echo "[4/4] Running ${PLOT_ACT_TB}..."
-"${RUN_PREFIX[@]}" "${PYTHON_BIN}" "${PLOT_ACT_TB}" \
-    --metrics "${ACT_METRICS}" \
-    --epochs "${ACT_EPOCHS}" \
-    --stats "${ACT_STATS}" \
-    --work-dir "${ACT_WORK}" \
-    --out-dir "${ACT_PLOTS}" \
-    --dataset "${DATASET_DIR}" \
-    --seed "${SEEDS[0]}" \
-    --dropout "${DROPOUT}"
+echo "[4/4] Running neurolens.plot_activation_testbench (${PLOT_ACT_TB})..."
+(
+    cd "${SRC_ROOT}"
+    "${RUN_PREFIX[@]}" "${PYTHON_BIN}" -m neurolens.plot_activation_testbench \
+        --metrics "${ACT_METRICS}" \
+        --epochs "${ACT_EPOCHS}" \
+        --stats "${ACT_STATS}" \
+        --work-dir "${ACT_WORK}" \
+        --out-dir "${ACT_PLOTS}" \
+        --dataset "${DATASET_DIR}" \
+        --seed "${SEEDS[0]}" \
+        --dropout "${DROPOUT}"
+)
 
 # Restore ownership of generated results to the invoking user (Native Linux only)
 if [[ "${HAS_SUDO}" -eq 1 ]]; then
