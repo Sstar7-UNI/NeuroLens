@@ -1,10 +1,14 @@
+from __future__ import annotations
+
 import json
 from pathlib import Path
+
 import h5py
 from neurolens.data_storage.ModelConfig import ModelConfig
 
+
 class ModelRepository:
-    def __init__(self,checkpoint:str,confPath:str):
+    def __init__(self, checkpoint: str, confPath: str):
         self._checkpoint = checkpoint
         self._confPath = confPath
 
@@ -15,36 +19,22 @@ class ModelRepository:
         if not config.validate():
             raise ValueError("Invalid model configuration")
 
-        data = {
-            "inputWidth": config.inputWidth,
-            "inputHeight": config.inputHeight,
-            "classNames": config.classNames,
-            "filterCounts": config.filterCounts,
-            "normalizationMean": config.normalizationMean,
-            "normalizationStd": config.normalizationStd,
-            "randomSeed": config.randomSeed,
-            "epochsTrained": config.epochsTrained,
-            "parameterCount": config.parameterCount,
-        }
-
         configPath = Path(self._confPath)
         configPath.parent.mkdir(parents=True, exist_ok=True)
 
         with configPath.open("w", encoding="utf-8") as file:
-            json.dump(data, file, indent=4, ensure_ascii=False)
+            json.dump(config.to_dict(), file, indent=4, ensure_ascii=False)
 
     def loadConfig(self) -> ModelConfig:
         with Path(self._confPath).open("r", encoding="utf-8") as file:
             data = json.load(file)
 
-        config = ModelConfig(**data)
-
+        config = ModelConfig.from_dict(data)
         if not config.validate():
             raise ValueError("Invalid model configuration")
-
         return config
 
-    def loadModel(self, config: ModelConfig = None):
+    def loadModel(self, config: ModelConfig | None = None):
         import tensorflow as tf
         from neurolens.network.CNNClassifier import CNNClassifier
         from neurolens.network.LegacyCNNClassifier import LegacyCNNClassifier
@@ -53,31 +43,26 @@ class ModelRepository:
             config = self.loadConfig()
 
         checkpointPath = Path(self._checkpoint)
-
         if not checkpointPath.is_file():
-            raise FileNotFoundError(
-                f"Model weights not found: {checkpointPath}"
-            )
+            raise FileNotFoundError(f"Model weights not found: {checkpointPath}")
 
         with h5py.File(checkpointPath, "r") as file:
-            legacy = (
-                "layers" in file
-                and "conv_block" in file["layers"]
-            )
+            legacy = "layers" in file and "conv_block" in file["layers"]
 
         if legacy:
             model = LegacyCNNClassifier(config)
+            in_channels = 1
         else:
-            model = CNNClassifier(config)
+            arch = config.resolved_architecture()
+            model = CNNClassifier(config, architecture=arch)
+            in_channels = arch.in_channels
 
         dummy = tf.zeros(
-            (1, config.inputHeight, config.inputWidth, 1),
+            (1, config.inputHeight, config.inputWidth, in_channels),
             dtype=tf.float32,
         )
-
         model(dummy, training=False)
         model.load_weights(str(checkpointPath))
-
         return model
 
     def savePrediction(self, result) -> None:
@@ -86,16 +71,13 @@ class ModelRepository:
             "confidence": result.getConfidence(),
             "inferenceTimeMs": result.inferenceTimeMs,
         }
-
         path = Path(self._confPath).with_suffix(".predictions.jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
-
         with path.open("a", encoding="utf-8") as file:
             file.write(json.dumps(data, ensure_ascii=False) + "\n")
 
     def saveEvaluation(self, report) -> None:
         path = Path(self._confPath).with_suffix(".evaluation.txt")
         path.parent.mkdir(parents=True, exist_ok=True)
-
         with path.open("w", encoding="utf-8") as file:
             file.write(report.generateReport())

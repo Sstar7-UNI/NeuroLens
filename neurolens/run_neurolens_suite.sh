@@ -642,7 +642,7 @@ mapfile -t FILTER_ARGS < <(filter_supported_args "${FILTER_TB}" \
     --verify-top-k 4 \
     --seeds "${SEEDS[@]}" \
     --workers "${NUM_CPUS}" \
-    --verbose 1)
+    --verbose 2)
 (
     cd "${SRC_ROOT}"
     "${PYTHON_CMD[@]}" -m neurolens.evaluation.Testbench "${FILTER_ARGS[@]}"
@@ -689,7 +689,7 @@ ACT_RAW_ARGS=(
     --full-grid
     --seeds "${SEEDS[@]}"
     --workers "${NUM_CPUS}"
-    --verbose 1
+    --verbose 2
 )
 if [[ "${ENFORCE_UNIFORM_PREPROCESSING}" == "1" ]]; then
     ACT_RAW_ARGS+=(--crop-to-brain --n4-bias --foreground-zscore)

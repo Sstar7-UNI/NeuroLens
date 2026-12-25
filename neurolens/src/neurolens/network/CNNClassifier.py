@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 import inspect
+from dataclasses import replace
 from typing import Callable
 
 import tensorflow as tf
 from neurolens.data_storage.ModelConfig import ModelConfig
 from neurolens.network.Activations import build_registered_activation, resolve_alias
+from neurolens.network.BlockSpecs import ArchitectureSpec
+from neurolens.network.ConvBlock import (
+    ConvBlock,
+    _make_norm,
+    _make_regularizer,
+    layer_accepts_training,
+)
 
 ActivationSpecType = (
     str
@@ -22,10 +30,10 @@ ActivationSpecType = (
 class CSineLU(tf.keras.layers.Layer):
 
     def __init__(
-            self,
-            p_init: float = 0.75,
-            w_init: float = 2.0,
-            **kwargs,
+        self,
+        p_init: float = 0.75,
+        w_init: float = 2.0,
+        **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.p_init = float(p_init)
@@ -80,6 +88,9 @@ class CSineLU(tf.keras.layers.Layer):
         cfg = super().get_config()
         cfg.update({"p_init": self.p_init, "w_init": self.w_init})
         return cfg
+
+
+@tf.keras.utils.register_keras_serializable()
 class ParametricSwish(tf.keras.layers.Layer):
     """Channel-wise parameterized Swish activation: f(x) = x * sigmoid(beta * x)."""
 
@@ -142,101 +153,156 @@ def _mish_fn(x: tf.Tensor) -> tf.Tensor:
 
 
 class CNNClassifier(tf.keras.Model):
-    """
-    Lightweight 2D CNN classifier for 4-class brain tumor MRI.
-    Supports dynamic input channel counts, parametric activation functions
-    (single activation or (conv_activation, head_activation) pair, defaulting to 'relu'),
-    and outputs raw class logits.
-    """
 
     def __init__(
         self,
         config: ModelConfig,
-        dropoutRate: float = 0.2,
-        activation: ActivationSpecType = "relu",
-        l2: float = 0.0,
+        architecture: ArchitectureSpec | None = None,
+        dropoutRate: float | None = None,
+        activation: ActivationSpecType | None = None,
+        l2: float | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
+        if not config.classNames:
+            raise ValueError("config.classNames must not be empty.")
+
         self.config = config
-        self.dropout_rate = float(dropoutRate)
-        self.l2 = float(l2)
-        self.activation_spec = activation
+        self.num_classes = len(config.classNames)
 
-        if isinstance(activation, (tuple, list)):
-            if len(activation) != 2:
-                raise ValueError(
-                    "activation tuple must contain exactly (conv_activation, head_activation)"
-                )
-            conv_act, head_act = activation[0], activation[1]
+        base_arch = (
+            architecture
+            if architecture is not None
+            else config.resolved_architecture()
+        )
+        base_arch.validate()
+
+        if activation is not None:
+            if isinstance(activation, (tuple, list)):
+                if len(activation) != 2:
+                    raise ValueError(
+                        "activation tuple must contain exactly (conv_activation, head_activation)"
+                    )
+                conv_act_override, head_act_override = activation[0], activation[1]
+            else:
+                conv_act_override, head_act_override = activation, activation
         else:
-            conv_act, head_act = activation, activation
+            conv_act_override = base_arch.default_conv_activation
+            head_act_override = base_arch.default_head_activation
 
-        self.conv_activation_name = self._describe_activation(conv_act)
-        self.head_activation_name = self._describe_activation(head_act)
+        self.activation_spec = activation if activation is not None else (
+            conv_act_override,
+            head_act_override,
+        )
+        self.conv_activation_name = self._describe_activation(conv_act_override)
+        self.head_activation_name = self._describe_activation(head_act_override)
         self.activation_name = (
             self.conv_activation_name
             if self.conv_activation_name == self.head_activation_name
             else f"{self.conv_activation_name}+{self.head_activation_name}"
         )
 
-        if not config.classNames:
-            raise ValueError("config.classNames must not be empty.")
-        self.num_classes = len(config.classNames)
-        filters = list(config.filterCounts) or [16, 32, 64]
+        eff_l2 = float(base_arch.default_l2 if l2 is None else l2)
+        if eff_l2 < 0.0:
+            raise ValueError(f"l2 must be non-negative, got {eff_l2}.")
+        self.l2 = eff_l2
 
-        reg = (
-            tf.keras.regularizers.l2(self.l2 / 2.0)
-            if self.l2 > 0.0
+        eff_head_dropout = (
+            float(dropoutRate)
+            if dropoutRate is not None
+            else (
+                float(base_arch.head.dropout_rate)
+                if base_arch.head.dropout_rate is not None
+                else 0.2
+            )
+        )
+        self.dropout_rate = eff_head_dropout
+
+        # Persist resolved JSON-serializable defaults onto self.architecture for exact reload.
+        resolved_head = replace(
+            base_arch.head,
+            dropout_rate=eff_head_dropout,
+            l2=base_arch.head.l2,
+        )
+        self.architecture = replace(
+            base_arch,
+            head=resolved_head,
+            default_conv_activation=(
+                conv_act_override
+                if isinstance(conv_act_override, str)
+                else base_arch.default_conv_activation
+            ),
+            default_head_activation=(
+                head_act_override
+                if isinstance(head_act_override, str)
+                else base_arch.default_head_activation
+            ),
+            default_l2=eff_l2,
+        )
+        self.architecture.validate()
+
+        self._stages: list[ConvBlock] = []
+        for idx, stage_spec in enumerate(self.architecture.blocks):
+            stage_act = (
+                stage_spec.activation
+                if stage_spec.activation is not None
+                else conv_act_override
+            )
+            self._stages.append(
+                ConvBlock(
+                    spec=stage_spec,
+                    activation_factory=self._build_activation_layer,
+                    activation_spec=stage_act,
+                    l2=eff_l2,
+                    name=f"stage_{idx}",
+                )
+            )
+
+        head = self.architecture.head
+        if head.pooling == "gap":
+            self._head_pool: tf.keras.layers.Layer = tf.keras.layers.GlobalAveragePooling2D(
+                name="global_avg_pool"
+            )
+        elif head.pooling == "gmp":
+            self._head_pool = tf.keras.layers.GlobalMaxPooling2D(name="global_max_pool")
+        else:
+            self._head_pool = tf.keras.layers.Flatten(name="head_flatten")
+
+        head_l2 = float(head.l2 if head.l2 is not None else eff_l2)
+        head_reg = _make_regularizer(head_l2)
+        head_act_spec = (
+            head.activation if head.activation is not None else head_act_override
+        )
+
+        self._head_layers: list[tuple[tf.keras.layers.Layer | None, ...]] = []
+        for idx, units in enumerate(head.hidden_units):
+            drop = (
+                tf.keras.layers.Dropout(eff_head_dropout, name=f"head_dropout_{idx}")
+                if eff_head_dropout > 0.0
+                else None
+            )
+            fc = tf.keras.layers.Dense(
+                units,
+                activation=None,
+                use_bias=(head.norm == "none"),
+                kernel_regularizer=head_reg,
+                name=f"head_fc_{idx}",
+            )
+            norm = _make_norm(head.norm, name=f"head_norm_{idx}")
+            act = self._build_activation_layer(
+                head_act_spec, name=f"head_act_{idx}", spatial=False
+            )
+            self._head_layers.append((drop, fc, norm, act, layer_accepts_training(act)))
+
+        self._pre_logit_dropout = (
+            tf.keras.layers.Dropout(eff_head_dropout, name="head_dropout_out")
+            if not head.hidden_units and eff_head_dropout > 0.0
             else None
-        )
-
-        self._blocks: list[tuple[tf.keras.layers.Layer, ...]] = []
-        for idx, f in enumerate(filters):
-            conv1 = tf.keras.layers.Conv2D(
-                f,
-                kernel_size=3,
-                padding="same",
-                use_bias=False,
-                kernel_regularizer=reg,
-                name=f"conv_{idx}_a",
-            )
-            bn1 = tf.keras.layers.BatchNormalization(name=f"bn_{idx}_a")
-            act1 = self._build_activation_layer(
-                conv_act, name=f"act_{idx}_a", spatial=True
-            )
-
-            conv2 = tf.keras.layers.Conv2D(
-                f,
-                kernel_size=3,
-                padding="same",
-                use_bias=False,
-                kernel_regularizer=reg,
-                name=f"conv_{idx}_b",
-            )
-            bn2 = tf.keras.layers.BatchNormalization(name=f"bn_{idx}_b")
-            act2 = self._build_activation_layer(
-                conv_act, name=f"act_{idx}_b", spatial=True
-            )
-
-            pool = tf.keras.layers.MaxPooling2D(pool_size=2, name=f"pool_{idx}")
-            self._blocks.append((conv1, bn1, act1, conv2, bn2, act2, pool))
-
-        self._gap = tf.keras.layers.GlobalAveragePooling2D(name="global_avg_pool")
-        self._dropout = tf.keras.layers.Dropout(self.dropout_rate, name="head_dropout")
-        self._dense_hidden = tf.keras.layers.Dense(
-            max(64, filters[-1]),
-            activation=None,
-            kernel_regularizer=reg,
-            name="head_fc",
-        )
-        self._dense_act = self._build_activation_layer(
-            head_act, name="head_act", spatial=False
         )
         self._classifier = tf.keras.layers.Dense(
             self.num_classes,
             activation=None,
-            kernel_regularizer=reg,
+            kernel_regularizer=head_reg,
             name="logits",
         )
 
@@ -326,12 +392,12 @@ class CNNClassifier(tf.keras.Model):
                 p
                 for p in sig.parameters.values()
                 if p.default is inspect.Parameter.empty
-                   and p.kind
-                   in (
-                       inspect.Parameter.POSITIONAL_ONLY,
-                       inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                       inspect.Parameter.KEYWORD_ONLY,
-                   )
+                and p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
             ]
             if not required and not has_var_positional:
                 created = activation()
@@ -340,21 +406,23 @@ class CNNClassifier(tf.keras.Model):
                     cfg["name"] = name
                     return type(created).from_config(cfg)
             return tf.keras.layers.Activation(activation, name=name)
+
         raise TypeError(f"Unsupported activation specification: {activation!r}")
 
     def call(self, inputs: tf.Tensor, training: bool = False) -> tf.Tensor:
         x = tf.cast(inputs, tf.float32)
-        for conv1, bn1, act1, conv2, bn2, act2, pool in self._blocks:
-            x = conv1(x)
-            x = bn1(x, training=training)
-            x = act1(x)
-            x = conv2(x)
-            x = bn2(x, training=training)
-            x = act2(x)
-            x = pool(x)
+        for stage in self._stages:
+            x = stage(x, training=training)
 
-        x = self._gap(x)
-        x = self._dropout(x, training=training)
-        x = self._dense_hidden(x)
-        x = self._dense_act(x)
+        x = self._head_pool(x)
+        for drop, fc, norm, act, needs_training in self._head_layers:
+            if drop is not None:
+                x = drop(x, training=training)
+            x = fc(x)
+            if norm is not None:
+                x = norm(x, training=training)
+            x = act(x, training=training) if needs_training else act(x)
+
+        if self._pre_logit_dropout is not None:
+            x = self._pre_logit_dropout(x, training=training)
         return self._classifier(x)
