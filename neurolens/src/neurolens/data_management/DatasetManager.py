@@ -18,7 +18,7 @@ class DatasetManager:
     def __init__(self, datasetPath: str) -> None:
         self._datasetPath: str = datasetPath
 
-    def loadDataset(self) -> DatasetManifest:
+    def loadDataset(self, failOnCrossSplitDuplicates: bool = False) -> DatasetManifest:
         source = Path(self._datasetPath).expanduser().resolve()
         if source.is_file() and source.suffix.lower() == ".zip":
             root = self._extractZip(source)
@@ -49,16 +49,87 @@ class DatasetManager:
             )
         if not records:
             raise ValueError("No supported images found in dataset.")
+        if failOnCrossSplitDuplicates:
+            seen: dict[str, tuple[SplitType, str]] = {}
+            duplicates: list[str] = []
+            for rec in records:
+                digest = hashlib.sha256(Path(rec.imagePath).read_bytes()).hexdigest()
+                if digest in seen:
+                    prev_split, prev_path = seen[digest]
+                    if prev_split != rec.split:
+                        duplicates.append(
+                            f"{prev_path} ({prev_split}) == {rec.imagePath} ({rec.split})"
+                        )
+                else:
+                    seen[digest] = (rec.split, rec.imagePath)
+            if duplicates:
+                sample = "\n  ".join(duplicates[:10])
+                raise ValueError(
+                    f"Found {len(duplicates)} cross-split duplicate image(s):\n  {sample}"
+                )
         return DatasetManifest(records)
+
+    @staticmethod
+    def verifySplitIndependence(
+        split: DatasetSplit,
+        checkContentHashes: bool = True,
+        checkPatientIds: bool = False,
+    ) -> bool:
+        partitions: dict[str, list[ImageRecord]] = {
+            "TRAINING": list(split.getTrainingSet()),
+            "VALIDATION": list(split.getValidationSet()),
+            "TEST": list(split.getTestSet()),
+        }
+
+        seen_paths: dict[Path, str] = {}
+        for part_name, recs in partitions.items():
+            for rec in recs:
+                resolved = Path(rec.imagePath).expanduser().resolve()
+                prev_part = seen_paths.get(resolved)
+                if prev_part is not None and prev_part != part_name:
+                    raise ValueError(
+                        f"Cross-split path leakage detected between {prev_part} and {part_name}: {resolved}"
+                    )
+                seen_paths[resolved] = part_name
+
+        if checkContentHashes:
+            seen_hashes: dict[str, tuple[str, str]] = {}
+            for part_name, recs in partitions.items():
+                for rec in recs:
+                    digest = hashlib.sha256(Path(rec.imagePath).read_bytes()).hexdigest()
+                    prev = seen_hashes.get(digest)
+                    if prev is not None and prev[0] != part_name:
+                        raise ValueError(
+                            f"Cross-split content leakage (SHA-256={digest[:12]}) between "
+                            f"{prev[0]} ({prev[1]}) and {part_name} ({rec.imagePath})"
+                        )
+                    seen_hashes[digest] = (part_name, rec.imagePath)
+
+        if checkPatientIds:
+            seen_patients: dict[str, tuple[str, str]] = {}
+            for part_name, recs in partitions.items():
+                for rec in recs:
+                    pid = getattr(rec, "patientId", None)
+                    if pid is None:
+                        continue
+                    prev = seen_patients.get(str(pid))
+                    if prev is not None and prev[0] != part_name:
+                        raise ValueError(
+                            f"Cross-split patient leakage (patientId={pid}) between "
+                            f"{prev[0]} ({prev[1]}) and {part_name} ({rec.imagePath})"
+                        )
+                    seen_patients[str(pid)] = (part_name, rec.imagePath)
+
+        return True
 
     def validateDataset(self) -> bool:
         try:
             self.loadDataset()
             return True
-        except (OSError,ValueError,RuntimeError,zipfile.BadZipFile):
+        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
             return False
 
-    def createSplits(self,manifest: DatasetManifest,seed: int) -> "DatasetSplit":
+    def createSplits(self, manifest: DatasetManifest, seed: int) -> "DatasetSplit":
 
         if not isinstance(seed, int):
             raise TypeError("seed must be an integer")
@@ -82,7 +153,7 @@ class DatasetManager:
             raise ValueError("Manifest contains an invalid split")
         return DatasetSplit(training, validation, testing)
 
-    def _detectSplit(self,imagePath: Path,root: Path) -> SplitType | None:
+    def _detectSplit(self, imagePath: Path, root: Path) -> SplitType | None:
 
         aliases = {
             "training": SplitType.TRAINING,
@@ -100,13 +171,13 @@ class DatasetManager:
         }
 
         if len(matches) > 1:
-            raise ValueError( f"Conflicting splits for: {imagePath}")
+            raise ValueError(f"Conflicting splits for: {imagePath}")
         return next(iter(matches), None)
 
     def _extractZip(self, archivePath: Path) -> Path:
         digest = hashlib.sha256()
         with archivePath.open("rb") as file:
-            for block in iter(lambda: file.read(1024 * 1024),b""):
+            for block in iter(lambda: file.read(1024 * 1024), b""):
                 digest.update(block)
 
         destination = archivePath.with_name(
@@ -119,7 +190,7 @@ class DatasetManager:
             total_size = 0
             for info in archive.infolist():
                 raw = info.filename.replace("\\", "/")
-                if (raw.startswith("/")or ".." in raw.split("/")or ":" in raw.split("/")[0]):
+                if (raw.startswith("/") or ".." in raw.split("/") or ":" in raw.split("/")[0]):
                     raise ValueError(f"Unsafe archive path: {info.filename}")
                 if stat.S_ISLNK(info.external_attr >> 16):
                     raise ValueError(f"Symbolic link not allowed: {info.filename}")
@@ -145,7 +216,7 @@ class DatasetManager:
             if destination.exists():
                 if not destination.is_dir() or not all(
                     (destination.joinpath(*rel.parts)).is_file()
-                    and (destination.joinpath(*rel.parts)).stat().st_size== info.file_size
+                    and (destination.joinpath(*rel.parts)).stat().st_size == info.file_size
                     for info, rel in entries):
                     raise ValueError(f"Existing extraction directory is incomplete: {destination}")
                 return destination
@@ -155,7 +226,7 @@ class DatasetManager:
                     target = temporary.joinpath(*relative.parts)
                     target.parent.mkdir(parents=True, exist_ok=True)
 
-                    with (archive.open(info) as src,target.open("xb") as dst):
+                    with (archive.open(info) as src, target.open("xb") as dst):
                         shutil.copyfileobj(src, dst)
                 temporary.rename(destination)
                 return destination

@@ -5,6 +5,7 @@ from typing import Callable
 
 import tensorflow as tf
 from neurolens.data_storage.ModelConfig import ModelConfig
+from neurolens.network.Activations import build_registered_activation, resolve_alias
 
 ActivationSpecType = (
     str
@@ -16,14 +17,8 @@ ActivationSpecType = (
     ]
 )
 
-
+@tf.keras.utils.register_keras_serializable()
 class CSineLU(tf.keras.layers.Layer):
-    """
-    Custom learnable activation:
-      f(x) = x                     for x >= 0
-      f(x) = p - (p / w) * sin(xw) for x < 0
-    with per-channel trainable parameters p and w.
-    """
 
     def __init__(
         self,
@@ -38,6 +33,11 @@ class CSineLU(tf.keras.layers.Layer):
         self.w = None
 
     def build(self, input_shape) -> None:
+        input_shape = tf.TensorShape(input_shape)
+        if input_shape.rank is None or input_shape.rank < 1 or input_shape[-1] is None:
+            raise ValueError(
+                f"CSineLU requires a defined last (channel) dimension, got input_shape={input_shape}."
+            )
         channels = int(input_shape[-1])
         self.p = self.add_weight(
             name="p",
@@ -54,25 +54,30 @@ class CSineLU(tf.keras.layers.Layer):
         super().build(input_shape)
 
     def call(self, inputs: tf.Tensor) -> tf.Tensor:
+        orig_dtype = inputs.dtype
         x = tf.cast(inputs, tf.float32)
         p = tf.cast(self.p, tf.float32)
         w = tf.cast(self.w, tf.float32)
 
-        xw = x * w
-        safe_w = tf.where(tf.abs(w) < 1e-4, tf.ones_like(w), w)
+        x_pos = tf.nn.relu(x)
+        x_neg = tf.minimum(x, 0.0)
+
+        xw = x_neg * w
+        small_xw = tf.abs(xw) < 1e-3
+        safe_w = tf.where(small_xw, tf.ones_like(xw), w)
         sin_over_w = tf.where(
-            tf.abs(w) < 1e-4,
-            x * (1.0 - (xw * xw) / 6.0),
+            small_xw,
+            x_neg * (1.0 - (xw * xw) / 6.0),
             tf.math.sin(xw) / safe_w,
         )
-        neg_branch = p - p * sin_over_w
-        return tf.where(x >= 0.0, x, neg_branch)
+
+        neg_branch = x_neg * (1.0 - p) + p * sin_over_w
+        return tf.cast(x_pos + neg_branch, orig_dtype)
 
     def get_config(self) -> dict:
         cfg = super().get_config()
         cfg.update({"p_init": self.p_init, "w_init": self.w_init})
         return cfg
-
 
 class ParametricSwish(tf.keras.layers.Layer):
     """Channel-wise parameterized Swish activation: f(x) = x * sigmoid(beta * x)."""
@@ -251,6 +256,10 @@ class CNNClassifier(tf.keras.Model):
         if isinstance(activation, str):
             raw = activation.strip()
             key = raw.lower().replace("-", "_")
+            key = resolve_alias(key)
+            registered = build_registered_activation(key, name)
+            if registered is not None:
+                return registered
 
             if key == "relu":
                 return tf.keras.layers.ReLU(name=name)

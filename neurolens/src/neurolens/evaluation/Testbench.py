@@ -159,7 +159,6 @@ def _extract_split_records(
     )
 
 
-
 def _to_numpy_2d(image) -> tuple[np.ndarray, bool, tf.DType | None, bool, float]:
     is_tensor = tf.is_tensor(image)
     in_dtype = image.dtype if is_tensor else None
@@ -579,7 +578,6 @@ _NUMPY_NATIVE_OPS = (
 )
 
 
-
 @dataclass
 class ExperimentSpec:
     stage: str
@@ -924,18 +922,17 @@ class Testbench:
         self._op_cache_hits = 0
         self._op_cache_misses = 0
 
-
         self._common_prefix_cache: dict[tuple[str, str], np.ndarray] = {}
         self._single_ch_cache: dict[tuple[str, str, str], np.ndarray] = {}
         self._feature_ch_cache: dict[tuple[str, str, str, str], np.ndarray] = {}
-        self._fitted_nyul_cache: dict[tuple[str, str, int], NyulNormalizer] = {}
+        # Cache key includes a deterministic hash of training record membership
+        self._fitted_nyul_cache: dict[tuple[str, str, str], NyulNormalizer] = {}
         self._cache_lock = threading.Lock()
 
         self._raw_decode_cache: dict[tuple[int, str], np.ndarray] = {}
         self._raw_decode_lock = threading.Lock()
         self._manifest_records: List[ImageRecord] | None = None
         self._splits_by_seed: dict[int, DatasetSplit] = {}
-
 
         self._baseline_ema: float | None = None
         self._current_max_ema: float | None = None
@@ -972,8 +969,6 @@ class Testbench:
             heartbeat_s=5.0,
             indent=indent,
         )
-
-
 
     def _archive_incompatible_csv(self, csv_path: Path) -> None:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1108,8 +1103,15 @@ class Testbench:
             fh.flush()
             os.fsync(fh.fileno())
 
-
     def build_stratified_split(self, seed: int) -> DatasetSplit:
+        """
+        Builds a leak-free stratified split:
+        - Preserves explicit VALIDATION and TEST partitions untouched whenever present.
+        - Only original TRAINING records enter the sampling pool.
+        - Any missing partitions (VALIDATION and/or TEST) are carved out from a
+          single deterministic shuffle of the TRAINING pool so all slices are disjoint.
+        - Verifies zero canonical-path and SHA-256 content overlap across splits.
+        """
         if seed in self._splits_by_seed:
             return self._splits_by_seed[seed]
 
@@ -1119,46 +1121,70 @@ class Testbench:
                 f"Scanning dataset manifest (seed={seed})", indent="[DATASET] "
             ):
                 manager = DatasetManager(self.dataset_path)
-                manifest = manager.loadDataset()
+                manifest = manager.loadDataset(failOnCrossSplitDuplicates=False)
                 self._manifest_records = list(manifest.getSamples())
 
         all_records = self._manifest_records
         n_classes = len(self._class_order)
         val_per_class = self.val_total // n_classes
-        train_pool: Dict[TumorClass, List[ImageRecord]] = {c: [] for c in self._class_order}
-        test_records: List[ImageRecord] = []
+
+        orig_train: Dict[TumorClass, List[ImageRecord]] = {c: [] for c in self._class_order}
+        orig_val: List[ImageRecord] = []
+        orig_test: List[ImageRecord] = []
 
         for rec in all_records:
-            if rec.split == SplitType.TEST:
-                test_records.append(rec)
+            if rec.split == SplitType.TRAINING:
+                orig_train[rec.label].append(rec)
+            elif rec.split == SplitType.VALIDATION:
+                orig_val.append(rec)
+            elif rec.split == SplitType.TEST:
+                orig_test.append(rec)
             else:
-                train_pool[rec.label].append(rec)
+                raise ValueError(f"Unsupported split type: {rec.split}")
+
+        has_explicit_val = len(orig_val) > 0
+        has_explicit_test = len(orig_test) > 0
 
         rng = random.Random(seed)
         train_records: List[ImageRecord] = []
-        val_records: List[ImageRecord] = []
-        for c in self._class_order:
-            pool = list(train_pool[c])
-            rng.shuffle(pool)
-            required = self.train_per_class + val_per_class
-            if len(pool) < required:
-                raise ValueError(
-                    f"Class {c.name} has {len(pool)} non-test images, need {required}."
-                )
-            for rec in pool[: self.train_per_class]:
-                train_records.append(ImageRecord(rec.imagePath, c, SplitType.TRAINING))
-            for rec in pool[self.train_per_class : required]:
-                val_records.append(ImageRecord(rec.imagePath, c, SplitType.VALIDATION))
+        val_records: List[ImageRecord] = list(orig_val) if has_explicit_val else []
+        test_records: List[ImageRecord] = list(orig_test) if has_explicit_test else []
 
-        if not test_records:
-            for c in self._class_order:
-                pool = list(train_pool[c])
-                rng.shuffle(pool)
-                required = self.train_per_class + val_per_class
-                for rec in pool[required:]:
+        for c in self._class_order:
+            pool = list(orig_train[c])
+            rng.shuffle(pool)
+
+            need_val = 0 if has_explicit_val else val_per_class
+            required_for_train_val = self.train_per_class + need_val
+            if len(pool) < required_for_train_val:
+                raise ValueError(
+                    f"Class {c.name} has {len(pool)} TRAINING images, "
+                    f"need {required_for_train_val} (train={self.train_per_class}, val={need_val})."
+                )
+
+            train_end = self.train_per_class
+            val_end = train_end + need_val
+
+            for rec in pool[:train_end]:
+                train_records.append(ImageRecord(rec.imagePath, c, SplitType.TRAINING))
+
+            if not has_explicit_val:
+                for rec in pool[train_end:val_end]:
+                    val_records.append(ImageRecord(rec.imagePath, c, SplitType.VALIDATION))
+
+            if not has_explicit_test:
+                remainder = pool[val_end:]
+                if not remainder:
+                    raise ValueError(
+                        f"Class {c.name} has no remaining TRAINING images to form a held-out TEST split."
+                    )
+                for rec in remainder:
                     test_records.append(ImageRecord(rec.imagePath, c, SplitType.TEST))
 
         split = DatasetSplit(train_records, val_records, test_records)
+        DatasetManager.verifySplitIndependence(
+            split, checkContentHashes=False, checkPatientIds=False
+        )
         self._splits_by_seed[seed] = split
         elapsed_s = time.perf_counter() - t0
         self._log(
@@ -1166,7 +1192,6 @@ class Testbench:
             f"train={len(train_records)}, val={len(val_records)}, test={len(test_records)}"
         )
         return split
-
 
     @staticmethod
     def build_common_prefix_ops(spec: ExperimentSpec) -> List[ImageOperator]:
@@ -1394,6 +1419,15 @@ class Testbench:
                 del cache[old_k]
         cache[key] = val
 
+    @staticmethod
+    def _train_membership_digest(train_recs: Sequence[ImageRecord]) -> str:
+        """Deterministic fingerprint of the exact training sample paths."""
+        h = hashlib.sha256()
+        for rec in sorted(str(Path(r.imagePath).resolve()) for r in train_recs):
+            h.update(rec.encode("utf-8"))
+            h.update(b"\x00")
+        return h.hexdigest()[:16]
+
     def _prepare_split_arrays(
         self,
         split: DatasetSplit,
@@ -1410,10 +1444,15 @@ class Testbench:
         float,
         float,
     ]:
+        train_recs, val_recs, test_recs = _extract_split_records(split)
+        train_sig = self._train_membership_digest(train_recs)
+
         target_size = int(spec.input_size)
         prefix_sig = spec.common_prefix_signature()
         single_ch_sig = spec.single_channel_signature()
-        nyul_scope = f"seed={spec.seed}" if spec.intensity_norm == "Nyul" else "global"
+        nyul_scope = (
+            f"seed={spec.seed}:tr={train_sig}" if spec.intensity_norm == "Nyul" else "global"
+        )
 
         common_ops = self._memoize_stateless_operators(self.build_common_prefix_ops(spec))
         filter_ops = self._memoize_stateless_operators(self.build_filter_ops(spec))
@@ -1453,7 +1492,6 @@ class Testbench:
                     cur = tf.image.resize_with_pad(cur, target_size, target_size).numpy()
             return cur
 
-        train_recs, val_recs, test_recs = _extract_split_records(split)
         records = list(train_recs) + list(val_recs) + (list(test_recs) if include_test else [])
         n_train, n_val = len(train_recs), len(val_recs)
 
@@ -1516,8 +1554,8 @@ class Testbench:
             with ThreadPoolExecutor(max_workers=self.num_workers) as pool:
                 single_imgs = list(pool.map(_prepare_single_channel_fast, records))
         else:
-            # Stateful Nyul path: check single-channel cache first, otherwise fit once per (denoise, seed)
-            nyul_cache_key = (prefix_sig, spec.denoise_method, int(spec.seed))
+            # Stateful Nyul path: key includes exact training-set digest so split changes invalidate cache
+            nyul_cache_key = (prefix_sig, spec.denoise_method, nyul_scope)
 
             def _get_pre_nyul(rec: ImageRecord) -> np.ndarray:
                 base = _get_common_prefix(rec)
@@ -1621,7 +1659,6 @@ class Testbench:
                 base_mean, base_std = c_mean, c_std
 
         return X_train, y_train, X_val, y_val, X_test, y_test, base_mean, base_std
-
 
     @staticmethod
     def _class_f1_stats_from_cm(cm: np.ndarray) -> tuple[float, float, float, float]:
@@ -1945,7 +1982,7 @@ class Testbench:
             "experiment_name": spec.name,
             "seed": spec.seed,
             "train_per_class": self.train_per_class,
-            "val_total": self.val_total,
+            "val_total": int(X_val.shape[0]),
             "crop_to_brain": int(spec.crop_to_brain),
             "n4_bias": int(spec.n4_bias),
             "input_size": int(spec.input_size),

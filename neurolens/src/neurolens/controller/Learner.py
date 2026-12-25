@@ -72,7 +72,7 @@ class EmaBalancedF1(keras.callbacks.Callback):
             return
 
         predictions = np.argmax(
-            self.model.predict(self._dataset, verbose=0),
+            self.model.predict(self._dataset, verbose=1),
             axis=1,
         )
 
@@ -217,7 +217,7 @@ class Learner:
             callbacks=callbacks,
             class_weight=classWeights,
             shuffle=False,
-            verbose=0,
+            verbose=1,
         )
         self._emit_phase(
             "fit_end",
