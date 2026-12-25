@@ -17,14 +17,15 @@ ActivationSpecType = (
     ]
 )
 
+
 @tf.keras.utils.register_keras_serializable()
 class CSineLU(tf.keras.layers.Layer):
 
     def __init__(
-        self,
-        p_init: float = 0.0,
-        w_init: float = 1.0,
-        **kwargs,
+            self,
+            p_init: float = 0.75,
+            w_init: float = 2.0,
+            **kwargs,
     ) -> None:
         super().__init__(**kwargs)
         self.p_init = float(p_init)
@@ -43,6 +44,7 @@ class CSineLU(tf.keras.layers.Layer):
             name="p",
             shape=(channels,),
             initializer=tf.keras.initializers.Constant(self.p_init),
+            constraint=lambda v: tf.clip_by_value(v, 0.0, 1.0),
             trainable=True,
         )
         self.w = self.add_weight(
@@ -78,7 +80,6 @@ class CSineLU(tf.keras.layers.Layer):
         cfg = super().get_config()
         cfg.update({"p_init": self.p_init, "w_init": self.w_init})
         return cfg
-
 class ParametricSwish(tf.keras.layers.Layer):
     """Channel-wise parameterized Swish activation: f(x) = x * sigmoid(beta * x)."""
 
@@ -94,6 +95,11 @@ class ParametricSwish(tf.keras.layers.Layer):
         self.beta = None
 
     def build(self, input_shape) -> None:
+        input_shape = tf.TensorShape(input_shape)
+        if input_shape.rank is None or input_shape.rank < 1 or input_shape[-1] is None:
+            raise ValueError(
+                f"ParametricSwish requires a defined last (channel) dimension, got input_shape={input_shape}."
+            )
         channels = int(input_shape[-1])
         self.beta = self.add_weight(
             name="beta",
@@ -104,9 +110,10 @@ class ParametricSwish(tf.keras.layers.Layer):
         super().build(input_shape)
 
     def call(self, inputs: tf.Tensor) -> tf.Tensor:
+        orig_dtype = inputs.dtype
         x = tf.cast(inputs, tf.float32)
         b = tf.cast(self.beta, tf.float32)
-        return x * tf.math.sigmoid(b * x)
+        return tf.cast(x * tf.math.sigmoid(b * x), orig_dtype)
 
     def get_config(self) -> dict:
         cfg = super().get_config()
@@ -173,6 +180,8 @@ class CNNClassifier(tf.keras.Model):
             else f"{self.conv_activation_name}+{self.head_activation_name}"
         )
 
+        if not config.classNames:
+            raise ValueError("config.classNames must not be empty.")
         self.num_classes = len(config.classNames)
         filters = list(config.filterCounts) or [16, 32, 64]
 
@@ -304,24 +313,33 @@ class CNNClassifier(tf.keras.Model):
             return type(activation).from_config(cfg)
 
         if callable(activation):
-            sig = inspect.signature(activation)
+            try:
+                sig = inspect.signature(activation)
+            except (TypeError, ValueError):
+                return tf.keras.layers.Activation(activation, name=name)
+
+            has_var_positional = any(
+                p.kind is inspect.Parameter.VAR_POSITIONAL
+                for p in sig.parameters.values()
+            )
             required = [
                 p
                 for p in sig.parameters.values()
                 if p.default is inspect.Parameter.empty
-                and p.kind
-                in (
-                    inspect.Parameter.POSITIONAL_ONLY,
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                )
+                   and p.kind
+                   in (
+                       inspect.Parameter.POSITIONAL_ONLY,
+                       inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                       inspect.Parameter.KEYWORD_ONLY,
+                   )
             ]
-            if not required:
+            if not required and not has_var_positional:
                 created = activation()
                 if isinstance(created, tf.keras.layers.Layer):
-                    created._name = name
-                    return created
+                    cfg = created.get_config()
+                    cfg["name"] = name
+                    return type(created).from_config(cfg)
             return tf.keras.layers.Activation(activation, name=name)
-
         raise TypeError(f"Unsupported activation specification: {activation!r}")
 
     def call(self, inputs: tf.Tensor, training: bool = False) -> tf.Tensor:

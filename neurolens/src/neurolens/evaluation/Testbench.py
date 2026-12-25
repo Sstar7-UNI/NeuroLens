@@ -35,6 +35,11 @@ except ImportError:  # pragma: no cover
     stats = None
 
 try:
+    from skimage.restoration import denoise_nl_means
+except ImportError:  # pragma: no cover
+    denoise_nl_means = None
+
+try:
     from skimage.restoration import denoise_wavelet, estimate_sigma
 except ImportError:  # pragma: no cover
     denoise_wavelet = None
@@ -63,6 +68,11 @@ from neurolens.preprocessing.MedicalOperators import (
     N4BiasFieldCorrector,
     NyulNormalizer,
 )
+
+
+def _fin(v: float, default: float = 1e9) -> float:
+    v = float(v)
+    return v if math.isfinite(v) else default
 
 
 def _format_duration(seconds: float) -> str:
@@ -197,22 +207,41 @@ def _box_mean(img: np.ndarray, radius: int) -> np.ndarray:
 
 
 def _estimate_noise_sigma_2d(img: np.ndarray) -> float:
+    """
+    Foreground-masked Laplacian MAD noise estimator.
+    Avoids large pure-black borders on uncropped MRIs collapsing MAD to 0.
+    """
+    arr = img.astype(np.float32)
+    fg_mask = arr > 0.03
+    if ndimage is not None:
+        interior = ndimage.binary_erosion(fg_mask, iterations=1)
+        if int(interior.sum()) < 64:
+            interior = fg_mask
+    else:
+        interior = fg_mask
+
+    lap = (
+        -4.0 * arr
+        + np.roll(arr, 1, axis=0)
+        + np.roll(arr, -1, axis=0)
+        + np.roll(arr, 1, axis=1)
+        + np.roll(arr, -1, axis=1)
+    )
+    vals = lap[interior] if int(interior.sum()) >= 64 else lap.ravel()
+    if vals.size > 0:
+        mad = float(np.median(np.abs(vals - np.median(vals))))
+        sig = mad / (0.6745 * math.sqrt(20.0))
+        if math.isfinite(sig) and sig > 1e-4:
+            return float(np.clip(sig, 1e-3, 0.15))
+
     if estimate_sigma is not None:
         try:
-            sig = float(estimate_sigma(img, channel_axis=None))
-            if math.isfinite(sig) and sig > 1e-5:
-                return sig
+            sig = float(estimate_sigma(arr, channel_axis=None))
+            if math.isfinite(sig) and sig > 1e-4:
+                return float(np.clip(sig, 1e-3, 0.15))
         except Exception:
             pass
-    lap = (
-        -4.0 * img
-        + np.roll(img, 1, axis=0)
-        + np.roll(img, -1, axis=0)
-        + np.roll(img, 1, axis=1)
-        + np.roll(img, -1, axis=1)
-    )
-    mad = float(np.median(np.abs(lap - np.median(lap))))
-    return max(mad / (0.6745 * math.sqrt(20.0)), 1e-3)
+    return 1e-3
 
 
 class ForegroundLCCCleaner(ImageOperator):
@@ -267,7 +296,7 @@ class ForegroundLCCCleaner(ImageOperator):
 class SUSANDenoiseFilter(ImageOperator):
     """
     SUSAN (Smallest Univalue Segment Assimilating Nucleus) edge-preserving denoiser.
-    Averages only spatial neighbors within a brightness-similarity threshold of the center pixel.
+    Uses foreground-masked noise estimation clamped to [0.045, 0.15] for stability across slices.
     """
 
     def __init__(self, radius: int = 2, sigma_spatial: float = 1.5) -> None:
@@ -277,7 +306,7 @@ class SUSANDenoiseFilter(ImageOperator):
     def apply(self, image):
         arr2d, is_tensor, in_dtype, had_channel, scale = _to_numpy_2d(image)
         sigma_n = _estimate_noise_sigma_2d(arr2d)
-        brightness_thresh = max(2.8 * sigma_n, 0.045)
+        brightness_thresh = float(np.clip(2.8 * sigma_n, 0.045, 0.15))
 
         r = self.radius
         padded = np.pad(arr2d, r, mode="reflect")
@@ -328,10 +357,7 @@ class GuidedImageFilter(ImageOperator):
 
 
 class WhiteStripeNormalizer(ImageOperator):
-    """
-    WhiteStripe MRI intensity harmonization: centers and scales intensities using the
-    Normal-Appearing White Matter (NAWM) histogram mode rather than tumor-skewed whole-brain stats.
-    """
+    """WhiteStripe MRI intensity harmonization using the NAWM histogram mode."""
 
     def __init__(self, bins: int = 128, smooth_sigma: float = 2.0) -> None:
         self.bins = int(bins)
@@ -402,8 +428,96 @@ class PercentileClipNormalizer(ImageOperator):
         return _from_numpy_2d(out, is_tensor, in_dtype, had_channel, scale)
 
 
+class GammaCorrectionFilter(ImageOperator):
+    """Foreground-masked global power-law contrast adjustment: out = x^gamma."""
+
+    def __init__(self, gamma: float = 0.7) -> None:
+        self.gamma = max(0.05, float(gamma))
+
+    def apply(self, image):
+        arr2d, is_tensor, in_dtype, had_channel, scale = _to_numpy_2d(image)
+        fg_mask = arr2d > 1e-4
+        out = np.power(np.clip(arr2d, 0.0, 1.0), self.gamma).astype(np.float32)
+        out[~fg_mask] = 0.0
+        return _from_numpy_2d(out, is_tensor, in_dtype, had_channel, scale)
+
+
+class LogTransformFilter(ImageOperator):
+    """Foreground-masked global logarithmic compression: log(1 + gain*x) / log(1 + gain)."""
+
+    def __init__(self, gain: float = 5.0) -> None:
+        self.gain = max(1e-3, float(gain))
+
+    def apply(self, image):
+        arr2d, is_tensor, in_dtype, had_channel, scale = _to_numpy_2d(image)
+        fg_mask = arr2d > 1e-4
+        denom = math.log1p(self.gain)
+        out = (np.log1p(self.gain * np.clip(arr2d, 0.0, 1.0)) / denom).astype(np.float32)
+        out[~fg_mask] = 0.0
+        return _from_numpy_2d(out, is_tensor, in_dtype, had_channel, scale)
+
+
+class UnsharpMaskFilter(ImageOperator):
+    """Foreground-normalized unsharp mask sharpening (prevents brain-perimeter halo artifacts)."""
+
+    def __init__(self, sigma: float = 1.5, amount: float = 0.8) -> None:
+        self.sigma = max(0.3, float(sigma))
+        self.amount = float(amount)
+
+    def _gauss(self, img: np.ndarray) -> np.ndarray:
+        if cv2 is not None:
+            ksize = max(3, int(6 * self.sigma + 1) | 1)
+            return cv2.GaussianBlur(
+                img.astype(np.float32),
+                (ksize, ksize),
+                sigmaX=self.sigma,
+                borderType=cv2.BORDER_REFLECT,
+            )
+        if ndimage is not None:
+            return ndimage.gaussian_filter(
+                img.astype(np.float32), sigma=self.sigma, mode="reflect"
+            )
+        return img.astype(np.float32)
+
+    def apply(self, image):
+        arr2d, is_tensor, in_dtype, had_channel, scale = _to_numpy_2d(image)
+        fg_mask = arr2d > 1e-4
+        fg_f = fg_mask.astype(np.float32)
+        den = self._gauss(fg_f)
+        num = self._gauss(arr2d * fg_f)
+        blurred = np.where(den > 1e-4, num / np.maximum(den, 1e-4), arr2d)
+        out = arr2d + self.amount * (arr2d - blurred)
+        out[~fg_mask] = 0.0
+        return _from_numpy_2d(out, is_tensor, in_dtype, had_channel, scale)
+
+
+class WhiteTopHatFilter(ImageOperator):
+    """Morphological White Top-Hat enhancement for small bright structures: I + alpha*(I - open(I))."""
+
+    def __init__(self, radius: int = 4, alpha: float = 0.5) -> None:
+        self.radius = int(radius)
+        self.alpha = float(alpha)
+
+    def apply(self, image):
+        arr2d, is_tensor, in_dtype, had_channel, scale = _to_numpy_2d(image)
+        k = 2 * self.radius + 1
+        if cv2 is not None:
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+            tophat = cv2.morphologyEx(arr2d, cv2.MORPH_TOPHAT, kernel)
+        elif ndimage is not None:
+            y, x = np.ogrid[-self.radius : self.radius + 1, -self.radius : self.radius + 1]
+            disk = (x * x + y * y) <= (self.radius * self.radius)
+            tophat = np.maximum(0.0, arr2d - ndimage.grey_opening(arr2d, footprint=disk))
+        else:
+            tophat = np.zeros_like(arr2d)
+
+        out = arr2d + self.alpha * tophat
+        out[arr2d <= 1e-4] = 0.0
+        return _from_numpy_2d(out, is_tensor, in_dtype, had_channel, scale)
+
+
 class TopHatBottomHatFilter(ImageOperator):
-    """Morphological White Top-Hat + Black Bottom-Hat local rim/core contrast enhancement."""
+    """Legacy morphological White Top-Hat + Black Bottom-Hat filter."""
 
     def __init__(
         self, radius: int = 4, alpha_top: float = 0.35, alpha_bot: float = 0.20
@@ -434,17 +548,34 @@ class TopHatBottomHatFilter(ImageOperator):
 
 
 class FastDenoiseFilter(ImageOperator):
-    """Edge-preserving MRI denoisers ('median', 'SUSAN', 'GIF', 'wavelet')."""
+    """MRI denoisers: 'median', 'NLM', 'SUSAN', plus legacy 'GIF'/'wavelet'."""
 
-    def __init__(self, method: str = "median") -> None:
+    def __init__(
+        self,
+        method: str = "median",
+        *,
+        nlm_h_mult: float = 1.1,
+        nlm_template_window: int = 5,
+        nlm_search_window: int = 11,
+        susan_radius: int = 2,
+        susan_sigma_spatial: float = 1.5,
+    ) -> None:
         self.method = str(method)
+        self.nlm_h_mult = float(nlm_h_mult)
+        self.nlm_template_window = int(nlm_template_window)
+        self.nlm_search_window = int(nlm_search_window)
+        self.susan_radius = int(susan_radius)
+        self.susan_sigma_spatial = float(susan_sigma_spatial)
+        method_low = self.method.lower()
         self._susan = (
-            SUSANDenoiseFilter(radius=2, sigma_spatial=1.5) if self.method == "SUSAN" else None
+            SUSANDenoiseFilter(radius=self.susan_radius, sigma_spatial=self.susan_sigma_spatial)
+            if method_low == "susan"
+            else None
         )
-        self._gif = GuidedImageFilter(radius=3, eps=2.5e-4) if self.method == "GIF" else None
+        self._gif = GuidedImageFilter(radius=3, eps=2.5e-4) if method_low == "gif" else None
         self._fallback = (
             DenoiseFilter(method=self.method)
-            if self.method not in {"median", "SUSAN", "GIF", "wavelet"}
+            if method_low not in {"median", "nlm", "susan", "gif", "wavelet"}
             else None
         )
 
@@ -457,7 +588,8 @@ class FastDenoiseFilter(ImageOperator):
             return self._fallback.apply(image)
 
         arr2d, is_tensor, in_dtype, had_channel, scale = _to_numpy_2d(image)
-        if self.method == "median":
+        method_low = self.method.lower()
+        if method_low == "median":
             if cv2 is not None:
                 u8 = np.clip(arr2d * 255.0, 0, 255).astype(np.uint8)
                 out = cv2.medianBlur(u8, 3).astype(np.float32) / 255.0
@@ -465,7 +597,35 @@ class FastDenoiseFilter(ImageOperator):
                 out = ndimage.median_filter(arr2d, size=3)
             else:
                 out = arr2d
-        elif self.method == "wavelet":
+        elif method_low == "nlm":
+            sigma_n = _estimate_noise_sigma_2d(arr2d)
+            if cv2 is not None:
+                u8 = np.clip(arr2d * 255.0, 0, 255).astype(np.uint8)
+                h_param = float(np.clip(sigma_n * 255.0 * self.nlm_h_mult, 3.0, 18.0))
+                out = (
+                    cv2.fastNlMeansDenoising(
+                        u8,
+                        None,
+                        h=h_param,
+                        templateWindowSize=self.nlm_template_window,
+                        searchWindowSize=self.nlm_search_window,
+                    ).astype(np.float32)
+                    / 255.0
+                )
+            elif denoise_nl_means is not None:
+                h_param = float(np.clip(sigma_n * self.nlm_h_mult, 0.01, 0.08))
+                out = denoise_nl_means(
+                    arr2d,
+                    h=h_param,
+                    sigma=sigma_n,
+                    patch_size=self.nlm_template_window,
+                    patch_distance=max(2, self.nlm_search_window // 2),
+                    fast_mode=True,
+                    channel_axis=None,
+                ).astype(np.float32)
+            else:
+                out = arr2d
+        elif method_low == "wavelet":
             if denoise_wavelet is not None:
                 out = denoise_wavelet(
                     arr2d,
@@ -512,6 +672,37 @@ class ParallelN4BiasFieldCorrector(ImageOperator):
         return self._get_worker_instance().apply(image)
 
 
+def _compute_sobel_channel(img2d: np.ndarray) -> np.ndarray:
+    """Foreground-masked Sobel magnitude normalized by interior 99th percentile."""
+    arr = img2d.astype(np.float32)
+    fg_mask = arr > 1e-4
+    if ndimage is not None:
+        interior = ndimage.binary_erosion(fg_mask, iterations=2)
+        if int(interior.sum()) < 32:
+            interior = fg_mask
+    else:
+        interior = fg_mask
+
+    if cv2 is not None:
+        gx = cv2.Sobel(arr, cv2.CV_32F, 1, 0, ksize=3, borderType=cv2.BORDER_REFLECT)
+        gy = cv2.Sobel(arr, cv2.CV_32F, 0, 1, ksize=3, borderType=cv2.BORDER_REFLECT)
+    elif ndimage is not None:
+        gx = ndimage.sobel(arr, axis=1, mode="reflect")
+        gy = ndimage.sobel(arr, axis=0, mode="reflect")
+    else:
+        gy, gx = np.gradient(arr)
+
+    mag = np.hypot(gx, gy).astype(np.float32)
+    ref_vals = mag[interior]
+    hi = float(np.percentile(ref_vals, 99.0)) if ref_vals.size > 16 else float(mag.max())
+    if hi > 1e-6:
+        norm_mag = np.clip(mag / hi, 0.0, 1.0).astype(np.float32)
+    else:
+        norm_mag = np.zeros_like(mag, dtype=np.float32)
+    norm_mag[~fg_mask] = 0.0
+    return norm_mag
+
+
 def _compute_lbp_channel(img2d: np.ndarray) -> np.ndarray:
     """Foreground-masked 8-neighbor Local Binary Pattern texture map in [0, 1]."""
     fg_mask = img2d > 1e-4
@@ -542,7 +733,7 @@ def _compute_log_channels(
     fg_mask = img2d > 1e-4
     for sigma in sigmas:
         if cv2 is not None:
-            ksize = int(6 * sigma + 1) | 1
+            ksize = max(3, int(6 * sigma + 1) | 1)
             smoothed = cv2.GaussianBlur(img2d.astype(np.float32), (ksize, ksize), sigmaX=sigma)
             resp = cv2.Laplacian(smoothed, cv2.CV_32F, ksize=3) * (sigma * sigma)
         elif ndimage is not None:
@@ -573,6 +764,10 @@ _NUMPY_NATIVE_OPS = (
     GuidedImageFilter,
     WhiteStripeNormalizer,
     PercentileClipNormalizer,
+    GammaCorrectionFilter,
+    LogTransformFilter,
+    UnsharpMaskFilter,
+    WhiteTopHatFilter,
     TopHatBottomHatFilter,
     FastDenoiseFilter,
 )
@@ -582,21 +777,23 @@ _NUMPY_NATIVE_OPS = (
 class ExperimentSpec:
     stage: str
     name: str
-    crop_to_brain: bool = True
-    n4_bias: bool = True
+    crop_to_brain: bool = False
+    n4_bias: bool = False
     input_size: int = 128
-    aug_copies: int = 8
+    aug_copies: int = 2
     aug_preset: str = "mri_full"
-    denoise_method: str = "median"        # "none" | "median" | "SUSAN" | "GIF" | "wavelet"
-    intensity_norm: str = "none"          # "none" | "percentile_clip" | "WhiteStripe" | "Nyul"
-    contrast_method: str = "CLAHE_2.0_8"  # "none" | "CLAHE_1.0_8" | "CLAHE_2.0_8"
-    edge_filter: str = "none"             # "none" | "TopHatBottomHat"
-    feature_channels: str = "none"        # "none" | "lbp" | "log" | "lbp_log"
-    foreground_zscore: bool = True
+    denoise_method: str = "none"     # "none" | "median" | "NLM" | "SUSAN" (legacy: "GIF", "wavelet")
+    intensity_norm: str = "none"     # "none" | "Nyul" (legacy: "percentile_clip", "WhiteStripe")
+    contrast_method: str = "none"    # "none" | "CLAHE_2.0_8" | "gamma_0.7" | "gamma_1.3" | "log" | "+"-chained
+    edge_filter: str = "none"        # "none" | "white_tophat" | "unsharp_mask" | "+"-chained
+    feature_channels: str = "none"   # "none" | "sobel" (legacy: "lbp", "log", "lbp_log")
+    foreground_zscore: bool = False
     seed: int = 42
 
     def num_channels(self) -> int:
-        return {"none": 1, "lbp": 2, "log": 3, "lbp_log": 4}.get(self.feature_channels, 1)
+        return {"none": 1, "sobel": 2, "lbp": 2, "log": 3, "lbp_log": 4}.get(
+            self.feature_channels, 1
+        )
 
     def common_prefix_signature(self) -> str:
         return f"crop={int(self.crop_to_brain)}|n4={int(self.n4_bias)}|sz={self.input_size}"
@@ -657,11 +854,20 @@ class _ExperimentRepository:
         return self._config
 
     def loadModel(
-        self, config: ModelConfig | None = None, in_channels: int | None = None
+        self,
+        config: ModelConfig | None = None,
+        in_channels: int | None = None,
+        dropout_rate: float = 0.25,
     ) -> CNNClassifier:
         cfg = config or self.loadConfig()
         ch = int(in_channels) if in_channels is not None else int(self._in_channels)
-        model = CNNClassifier(cfg)
+        cnn_params = inspect.signature(CNNClassifier).parameters
+        if "dropoutRate" in cnn_params:
+            model = CNNClassifier(cfg, dropoutRate=dropout_rate)
+        elif "dropout_rate" in cnn_params:
+            model = CNNClassifier(cfg, dropout_rate=dropout_rate)
+        else:
+            model = CNNClassifier(cfg)
         dummy = tf.zeros((1, cfg.inputHeight, cfg.inputWidth, ch), dtype=tf.float32)
         model(dummy, training=False)
         model.load_weights(self._checkpoint)
@@ -826,7 +1032,7 @@ class Testbench:
 
     _SERIALIZED_OP_CLASSES = {"DenoiseFilter"}
     _MAX_OP_MEM_ENTRIES = 25000
-    BASELINE_NAME = "baseline_aug8"
+    BASELINE_NAME = "baseline_unfiltered"
 
     def __init__(
         self,
@@ -837,17 +1043,23 @@ class Testbench:
         work_dir: str = "results/testbench_filter_runs",
         *,
         train_per_class: int = 150,
-        val_total: int = 400,
+        val_total: int = 1120,
+        all_data: bool = False,
         input_size: int = 128,
-        aug_copies: int = 8,
+        aug_copies: int = 2,
+        aug_preset: str = "mri_full",
+        crop_to_brain: bool = False,
+        n4_bias: bool = False,
+        foreground_zscore: bool = False,
         filter_counts: Sequence[int] = (16, 32, 64),
-        epochs: int = 35,
+        epochs: int = 60,
         batch_size: int = 64,
         learning_rate: float = 1e-3,
         weight_decay: float = 1e-4,
-        dropout_rate: float = 0.2,
-        patience: int = 6,
-        ema_alpha: float = 0.5,
+        dropout_rate: float = 0.25,
+        patience: int = 10,
+        ema_alpha: float = 0.4,
+        verify_top_k: int = 4,
         seeds: Sequence[int] = (42, 100, 2026),
         max_cached_tensors: int = 12000,
         num_workers: int | None = None,
@@ -876,8 +1088,13 @@ class Testbench:
         self.work_dir = Path(work_dir)
         self.train_per_class = int(train_per_class)
         self.val_total = int(val_total)
+        self.all_data = bool(all_data)
         self.input_size = int(input_size)
         self.aug_copies = int(aug_copies)
+        self.aug_preset = str(aug_preset)
+        self.crop_to_brain = bool(crop_to_brain)
+        self.n4_bias = bool(n4_bias)
+        self.foreground_zscore = bool(foreground_zscore)
         self.filter_counts = list(filter_counts)
         self.epochs = int(epochs)
         self.batch_size = int(batch_size)
@@ -886,6 +1103,7 @@ class Testbench:
         self.dropout_rate = float(dropout_rate)
         self.patience = int(patience)
         self.ema_alpha = float(ema_alpha)
+        self.verify_top_k = max(2, int(verify_top_k))
         self.seeds = [int(s) for s in seeds] or [42]
         self.max_cached_tensors = int(max_cached_tensors)
         self.num_workers = max(1, int(num_workers or (os.cpu_count() or 4)))
@@ -925,7 +1143,6 @@ class Testbench:
         self._common_prefix_cache: dict[tuple[str, str], np.ndarray] = {}
         self._single_ch_cache: dict[tuple[str, str, str], np.ndarray] = {}
         self._feature_ch_cache: dict[tuple[str, str, str, str], np.ndarray] = {}
-        # Cache key includes a deterministic hash of training record membership
         self._fitted_nyul_cache: dict[tuple[str, str, str], NyulNormalizer] = {}
         self._cache_lock = threading.Lock()
 
@@ -933,6 +1150,7 @@ class Testbench:
         self._raw_decode_lock = threading.Lock()
         self._manifest_records: List[ImageRecord] | None = None
         self._splits_by_seed: dict[int, DatasetSplit] = {}
+        self._effective_train_per_class: dict[int, int] = {}
 
         self._baseline_ema: float | None = None
         self._current_max_ema: float | None = None
@@ -942,6 +1160,7 @@ class Testbench:
 
         self._suite_start = time.perf_counter()
         self._run_counter = 0
+        self._all_csv_keys: set[tuple[str, str, int]] = set()
         self._completed_runs: dict[tuple[str, str, int], dict] = {}
         self._completed_by_sig: dict[tuple[str, int], dict] = {}
         self._run_dirs_by_sig: dict[tuple[str, int], Path] = {}
@@ -968,6 +1187,23 @@ class Testbench:
             enabled=self.verbose >= 1,
             heartbeat_s=5.0,
             indent=indent,
+        )
+
+    def _row_matches_spec(self, row: dict, spec: ExperimentSpec) -> bool:
+        return (
+            int(row.get("crop_to_brain", -1)) == int(spec.crop_to_brain)
+            and int(row.get("n4_bias", -1)) == int(spec.n4_bias)
+            and int(row.get("input_size", -1)) == int(spec.input_size)
+            and int(row.get("aug_copies", -1)) == int(spec.aug_copies)
+            and str(row.get("aug_preset", "")) == str(spec.aug_preset)
+            and str(row.get("denoise_method", "")) == str(spec.denoise_method)
+            and str(row.get("edge_filter", "")) == str(spec.edge_filter)
+            and str(row.get("contrast_method", "")) == str(spec.contrast_method)
+            and str(row.get("intensity_norm", "")) == str(spec.intensity_norm)
+            and str(row.get("feature_channels", "")) == str(spec.feature_channels)
+            and int(row.get("foreground_zscore", -1)) == int(spec.foreground_zscore)
+            and str(row.get("pipeline_signature", "")) == spec.pipeline_signature()
+            and int(row.get("val_total", -1)) == int(self.val_total)
         )
 
     def _archive_incompatible_csv(self, csv_path: Path) -> None:
@@ -1045,17 +1281,21 @@ class Testbench:
 
     def _register_completed_row(self, row: dict) -> None:
         key = (row["stage"], row["experiment_name"], int(row["seed"]))
+        self._all_csv_keys.add(key)
         self._completed_runs[key] = row
         cfg_sig = f"aug={row['aug_copies']}:{row['aug_preset']}|{row['pipeline_signature']}"
         self._completed_by_sig[(cfg_sig, int(row["seed"]))] = row
         run_id = int(row["run_id"])
         self._run_counter = max(self._run_counter, run_id)
-        cand_dir = (
-            self.work_dir
-            / f"run_{run_id:04d}_{row['stage']}_{row['experiment_name']}_s{int(row['seed'])}"
-        )
-        if cand_dir.exists():
-            self._run_dirs_by_sig[(cfg_sig, int(row["seed"]))] = cand_dir
+        safe_name = row["experiment_name"].replace("+", "_plus_")
+        for candidate_name in (safe_name, row["experiment_name"]):
+            cand_dir = (
+                self.work_dir
+                / f"run_{run_id:04d}_{row['stage']}_{candidate_name}_s{int(row['seed'])}"
+            )
+            if cand_dir.exists():
+                self._run_dirs_by_sig[(cfg_sig, int(row["seed"]))] = cand_dir
+                break
 
     def _sanitize_existing_epoch_results(self) -> None:
         if not self.epoch_csv.exists() or self.epoch_csv.stat().st_size == 0:
@@ -1074,7 +1314,7 @@ class Testbench:
                     parsed["stage"],
                     parsed["experiment_name"],
                     int(parsed["seed"]),
-                ) not in self._completed_runs:
+                ) not in self._all_csv_keys:
                     needs_rewrite = True
                     continue
                 valid_rows.append(parsed)
@@ -1103,15 +1343,19 @@ class Testbench:
             fh.flush()
             os.fsync(fh.fileno())
 
+    @staticmethod
+    def _verify_split_disjoint(split: DatasetSplit) -> None:
+        train_recs, val_recs, test_recs = _extract_split_records(split)
+        train_paths = {os.path.realpath(r.imagePath) for r in train_recs}
+        val_paths = {os.path.realpath(r.imagePath) for r in val_recs}
+        test_paths = {os.path.realpath(r.imagePath) for r in test_recs}
+        if train_paths & val_paths:
+            raise ValueError("Train/val path overlap detected in split.")
+        if (train_paths | val_paths) & test_paths:
+            raise ValueError("Test path leaked into train/val in split.")
+
     def build_stratified_split(self, seed: int) -> DatasetSplit:
-        """
-        Builds a leak-free stratified split:
-        - Preserves explicit VALIDATION and TEST partitions untouched whenever present.
-        - Only original TRAINING records enter the sampling pool.
-        - Any missing partitions (VALIDATION and/or TEST) are carved out from a
-          single deterministic shuffle of the TRAINING pool so all slices are disjoint.
-        - Verifies zero canonical-path and SHA-256 content overlap across splits.
-        """
+        """Builds a leak-free stratified split preserving explicit val/test partitions."""
         if seed in self._splits_by_seed:
             return self._splits_by_seed[seed]
 
@@ -1182,16 +1426,53 @@ class Testbench:
                     test_records.append(ImageRecord(rec.imagePath, c, SplitType.TEST))
 
         split = DatasetSplit(train_records, val_records, test_records)
-        DatasetManager.verifySplitIndependence(
-            split, checkContentHashes=False, checkPatientIds=False
-        )
+        if hasattr(DatasetManager, "verifySplitIndependence"):
+            DatasetManager.verifySplitIndependence(
+                split, checkContentHashes=False, checkPatientIds=False
+            )
+        self._verify_split_disjoint(split)
         self._splits_by_seed[seed] = split
+        self._effective_train_per_class[seed] = int(len(train_records) // max(1, n_classes))
         elapsed_s = time.perf_counter() - t0
         self._log(
             f"[DATASET] Split (seed={seed}) ready in {elapsed_s:.2f}s -> "
             f"train={len(train_records)}, val={len(val_records)}, test={len(test_records)}"
         )
         return split
+
+    def _resolve_split_for_seed(self, seed: int) -> DatasetSplit:
+        if not self.all_data:
+            return self.build_stratified_split(seed)
+
+        orig_tpc = self.train_per_class
+        lo, hi = 1, 100_000
+        best_per_class = 0
+        best_split = None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            self.train_per_class = mid
+            self._splits_by_seed.pop(seed, None)
+            try:
+                candidate = self.build_stratified_split(seed)
+            except ValueError:
+                hi = mid - 1
+                continue
+            best_per_class = mid
+            best_split = candidate
+            lo = mid + 1
+
+        if best_split is None:
+            self.train_per_class = orig_tpc
+            raise ValueError(
+                "No valid stratified split found (dataset too small for val_total)."
+            )
+
+        self.train_per_class = best_per_class
+        self._splits_by_seed[seed] = best_split
+        n_classes = max(1, len(self._class_order))
+        tr_recs, _, _ = _extract_split_records(best_split)
+        self._effective_train_per_class[seed] = int(len(tr_recs) // n_classes)
+        return best_split
 
     @staticmethod
     def build_common_prefix_ops(spec: ExperimentSpec) -> List[ImageOperator]:
@@ -1206,25 +1487,64 @@ class Testbench:
     @staticmethod
     def build_filter_ops(spec: ExperimentSpec) -> List[ImageOperator]:
         ops: List[ImageOperator] = []
-        if spec.denoise_method != "none":
+
+        # 1. Denoise first so noise is not amplified by downstream contrast/sharpening
+        if spec.denoise_method and spec.denoise_method.lower() != "none":
             ops.append(FastDenoiseFilter(method=spec.denoise_method))
 
-        if spec.intensity_norm == "percentile_clip":
-            ops.append(PercentileClipNormalizer(low_pct=0.5, high_pct=99.9))
-        elif spec.intensity_norm == "WhiteStripe":
-            ops.append(WhiteStripeNormalizer())
-        elif spec.intensity_norm == "Nyul":
+        # 2. Intensity standardisation (Nyul fitted on train split only)
+        norm_low = str(spec.intensity_norm).strip().lower()
+        if norm_low == "nyul":
             ops.append(NyulNormalizer())
+        elif norm_low == "percentile_clip":
+            ops.append(PercentileClipNormalizer(low_pct=0.5, high_pct=99.9))
+        elif norm_low == "whitestripe":
+            ops.append(WhiteStripeNormalizer())
 
-        if spec.edge_filter == "TopHatBottomHat":
-            ops.append(TopHatBottomHatFilter(radius=4, alpha_top=0.35, alpha_bot=0.20))
+        # Parse edge_filter tokens (supports "+" chaining)
+        edge_tokens = [
+            t.strip()
+            for t in str(spec.edge_filter).split("+")
+            if t.strip() and t.strip().lower() != "none"
+        ]
 
-        if spec.contrast_method == "CLAHE":
-            ops.append(CLAHEFilter(clip_limit=2.0, tile_grid_size=(8, 8)))
-        elif spec.contrast_method.startswith("CLAHE_"):
-            _, clip_str, grid_str = spec.contrast_method.split("_")
-            grid = int(grid_str)
-            ops.append(CLAHEFilter(clip_limit=float(clip_str), tile_grid_size=(grid, grid)))
+        # 3. Structural boost prior to contrast equalization (White Top-Hat)
+        for tok in edge_tokens:
+            low = tok.lower()
+            if low in ("white_tophat", "tophat"):
+                ops.append(WhiteTopHatFilter(radius=4, alpha=0.5))
+            elif low == "tophatbottomhat":
+                ops.append(TopHatBottomHatFilter(radius=4, alpha_top=0.35, alpha_bot=0.20))
+
+        # 4. Global / local contrast (supports "+" chaining, e.g. "gamma_0.7+CLAHE_2.0_8", "log+CLAHE_2.0_8")
+        contrast_tokens = [
+            t.strip()
+            for t in str(spec.contrast_method).split("+")
+            if t.strip() and t.strip().lower() != "none"
+        ]
+        for tok in contrast_tokens:
+            low = tok.lower()
+            if low == "clahe":
+                ops.append(CLAHEFilter(clip_limit=2.0, tile_grid_size=(8, 8)))
+            elif low.startswith("clahe_"):
+                _, clip_str, grid_str = tok.split("_")
+                grid = int(grid_str)
+                ops.append(CLAHEFilter(clip_limit=float(clip_str), tile_grid_size=(grid, grid)))
+            elif low == "gamma":
+                ops.append(GammaCorrectionFilter(gamma=0.7))
+            elif low.startswith("gamma_"):
+                ops.append(GammaCorrectionFilter(gamma=float(tok.split("_", 1)[1])))
+            elif low == "log":
+                ops.append(LogTransformFilter(gain=5.0))
+            elif low.startswith("log_"):
+                ops.append(LogTransformFilter(gain=float(tok.split("_", 1)[1])))
+
+        # 5. Sharpening after contrast equalization (Unsharp Mask)
+        for tok in edge_tokens:
+            low = tok.lower()
+            if low in ("unsharp_mask", "unsharp"):
+                ops.append(UnsharpMaskFilter(sigma=1.5, amount=0.8))
+
         return ops
 
     @classmethod
@@ -1400,6 +1720,10 @@ class Testbench:
         if feature_channels == "none":
             return img
         base2d = img[..., 0]
+        if feature_channels == "sobel":
+            return np.stack([base2d, _compute_sobel_channel(base2d)], axis=-1).astype(
+                np.float32
+            )
         if feature_channels == "lbp":
             return np.stack([base2d, _compute_lbp_channel(base2d)], axis=-1).astype(np.float32)
         if feature_channels == "log":
@@ -1421,7 +1745,6 @@ class Testbench:
 
     @staticmethod
     def _train_membership_digest(train_recs: Sequence[ImageRecord]) -> str:
-        """Deterministic fingerprint of the exact training sample paths."""
         h = hashlib.sha256()
         for rec in sorted(str(Path(r.imagePath).resolve()) for r in train_recs):
             h.update(rec.encode("utf-8"))
@@ -1451,7 +1774,9 @@ class Testbench:
         prefix_sig = spec.common_prefix_signature()
         single_ch_sig = spec.single_channel_signature()
         nyul_scope = (
-            f"seed={spec.seed}:tr={train_sig}" if spec.intensity_norm == "Nyul" else "global"
+            f"seed={spec.seed}:tr={train_sig}"
+            if str(spec.intensity_norm).lower() == "nyul"
+            else "global"
         )
 
         common_ops = self._memoize_stateless_operators(self.build_common_prefix_ops(spec))
@@ -1554,7 +1879,6 @@ class Testbench:
             with ThreadPoolExecutor(max_workers=self.num_workers) as pool:
                 single_imgs = list(pool.map(_prepare_single_channel_fast, records))
         else:
-            # Stateful Nyul path: key includes exact training-set digest so split changes invalidate cache
             nyul_cache_key = (prefix_sig, spec.denoise_method, nyul_scope)
 
             def _get_pre_nyul(rec: ImageRecord) -> np.ndarray:
@@ -1791,233 +2115,264 @@ class Testbench:
 
         n_classes = len(self._class_order)
         in_channels = spec.num_channels()
-        split = self.build_stratified_split(spec.seed)
+        split = self._resolve_split_for_seed(spec.seed)
         X_train, y_train, X_val, y_val, X_test, y_test, mean, std = (
             self._prepare_split_arrays(split, spec, include_test=include_test)
         )
+        effective_tpc = self._effective_train_per_class.get(
+            spec.seed, int(len(y_train) // max(1, n_classes))
+        )
 
-        run_dir = self.work_dir / f"run_{run_id:04d}_{spec.stage}_{spec.name}_s{spec.seed}"
+        safe_name = spec.name.replace("+", "_plus_")
+        run_dir = self.work_dir / f"run_{run_id:04d}_{spec.stage}_{safe_name}_s{spec.seed}"
         repo = _ExperimentRepository(run_dir)
-        model, model_cfg = self._build_model(spec, mean, std)
+        model = None
+        optimizer = None
+        best_model = None
+        X_train_t = None
+        y_train_t = None
+        X_val_t = None
+        y_val_t = None
 
-        X_train_t = tf.constant(X_train, dtype=tf.float32)
-        y_train_t = tf.constant(y_train, dtype=tf.int32)
-        X_val_t = tf.constant(X_val, dtype=tf.float32)
-        y_val_t = tf.constant(y_val, dtype=tf.int32)
+        try:
+            model, model_cfg = self._build_model(spec, mean, std)
 
-        copies = max(0, int(spec.aug_copies))
-        n_base = int(X_train.shape[0])
-        n_train_total = n_base * (copies + 1)
-        n_val_total = int(X_val.shape[0])
-        batch_size = int(self.batch_size)
-        steps_per_epoch = max(1, math.ceil(n_train_total / batch_size))
+            X_train_t = tf.constant(X_train, dtype=tf.float32)
+            y_train_t = tf.constant(y_train, dtype=tf.int32)
+            X_val_t = tf.constant(X_val, dtype=tf.float32)
+            y_val_t = tf.constant(y_val, dtype=tf.int32)
 
-        lr_schedule = tf.keras.optimizers.schedules.CosineDecay(
-            initial_learning_rate=self.learning_rate,
-            decay_steps=max(1, self.epochs * steps_per_epoch),
-            alpha=0.01,
-        )
-        optimizer = tf.keras.optimizers.AdamW(
-            learning_rate=lr_schedule,
-            weight_decay=self.weight_decay,
-            clipnorm=1.0,
-        )
-        ce_loss = tf.keras.losses.CategoricalCrossentropy(from_logits=True)
+            copies = max(0, int(spec.aug_copies))
+            use_aug = copies > 0 and spec.aug_preset.strip().lower() != "none"
+            n_base = int(X_train.shape[0])
+            n_train_total = n_base * (copies + 1) if use_aug else n_base
+            n_val_total = int(X_val.shape[0])
+            batch_size = int(self.batch_size)
+            steps_per_epoch = max(1, math.ceil(n_train_total / batch_size))
 
-        @tf.function
-        def _run_train_epoch():
-            base_idx = tf.tile(tf.range(n_base, dtype=tf.int32), [copies + 1])
-            shuffled_idx = tf.random.shuffle(base_idx)
-            loss_sum = tf.constant(0.0, dtype=tf.float64)
-            batches = tf.constant(0, dtype=tf.int32)
-            cm = tf.zeros((n_classes, n_classes), dtype=tf.int64)
+            lr_schedule = tf.keras.optimizers.schedules.CosineDecay(
+                initial_learning_rate=self.learning_rate,
+                decay_steps=max(1, self.epochs * steps_per_epoch),
+                alpha=0.01,
+            )
+            optimizer = tf.keras.optimizers.AdamW(
+                learning_rate=lr_schedule,
+                weight_decay=self.weight_decay,
+                clipnorm=1.0,
+            )
+            ce_loss = tf.keras.losses.CategoricalCrossentropy(from_logits=True)
 
-            for start in tf.range(0, n_train_total, batch_size):
-                end = tf.minimum(start + batch_size, n_train_total)
-                b_idx = shuffled_idx[start:end]
-                bx = tf.gather(X_train_t, b_idx)
-                by = tf.gather(y_train_t, b_idx)
+            @tf.function
+            def _run_train_epoch():
+                shuffled_idx = tf.random.shuffle(tf.range(n_train_total, dtype=tf.int32))
+                loss_sum = tf.constant(0.0, dtype=tf.float64)
+                batches = tf.constant(0, dtype=tf.int32)
+                cm = tf.zeros((n_classes, n_classes), dtype=tf.int64)
 
-                if copies > 0:
-                    is_aug = tf.reshape(b_idx >= n_base, [-1, 1, 1, 1])
-                    bx = tf.where(is_aug, self._augment_batch_gpu(bx, spec.aug_preset), bx)
+                for start in tf.range(0, n_train_total, batch_size):
+                    end = tf.minimum(start + batch_size, n_train_total)
+                    b_idx = shuffled_idx[start:end]
+                    img_idx = tf.math.floormod(b_idx, n_base)
+                    bx = tf.gather(X_train_t, img_idx)
+                    by = tf.gather(y_train_t, img_idx)
 
-                with tf.GradientTape() as tape:
-                    logits = model(bx, training=True)
+                    if use_aug:
+                        is_aug = tf.reshape(b_idx >= n_base, [-1, 1, 1, 1])
+                        bx = tf.where(
+                            is_aug, self._augment_batch_gpu(bx, spec.aug_preset), bx
+                        )
+
+                    with tf.GradientTape() as tape:
+                        logits = model(bx, training=True)
+                        loss = ce_loss(tf.one_hot(by, depth=n_classes), logits)
+                        if model.losses:
+                            loss = loss + tf.add_n(model.losses)
+                    grads = tape.gradient(loss, model.trainable_variables)
+                    grads_and_vars = [
+                        (g, v)
+                        for g, v in zip(grads, model.trainable_variables)
+                        if g is not None
+                    ]
+                    optimizer.apply_gradients(grads_and_vars)
+
+                    loss_sum += tf.cast(loss, tf.float64)
+                    batches += 1
+                    preds = tf.argmax(logits, axis=-1, output_type=tf.int32)
+                    cm += tf.math.confusion_matrix(
+                        by, preds, num_classes=n_classes, dtype=tf.int64
+                    )
+
+                return loss_sum / tf.cast(tf.maximum(1, batches), tf.float64), cm
+
+            @tf.function
+            def _run_val_epoch():
+                loss_sum = tf.constant(0.0, dtype=tf.float64)
+                batches = tf.constant(0, dtype=tf.int32)
+                cm = tf.zeros((n_classes, n_classes), dtype=tf.int64)
+
+                for start in tf.range(0, n_val_total, batch_size):
+                    end = tf.minimum(start + batch_size, n_val_total)
+                    bx = X_val_t[start:end]
+                    by = y_val_t[start:end]
+                    logits = model(bx, training=False)
                     loss = ce_loss(tf.one_hot(by, depth=n_classes), logits)
-                    if model.losses:
-                        loss = loss + tf.add_n(model.losses)
-                grads = tape.gradient(loss, model.trainable_variables)
-                optimizer.apply_gradients(zip(grads, model.trainable_variables))
 
-                loss_sum += tf.cast(loss, tf.float64)
-                batches += 1
-                preds = tf.argmax(logits, axis=-1, output_type=tf.int32)
-                cm += tf.math.confusion_matrix(
-                    by, preds, num_classes=n_classes, dtype=tf.int64
+                    loss_sum += tf.cast(loss, tf.float64)
+                    batches += 1
+                    preds = tf.argmax(logits, axis=-1, output_type=tf.int32)
+                    cm += tf.math.confusion_matrix(
+                        by, preds, num_classes=n_classes, dtype=tf.int64
+                    )
+
+                return loss_sum / tf.cast(tf.maximum(1, batches), tf.float64), cm
+
+            best_ema_bal = -1.0
+            best_val_macro = -1.0
+            best_val_min_c = -1.0
+            best_val_std = 0.0
+            best_val_loss = float("inf")
+            best_epoch = 0
+            ema_raw = 0.0
+            epochs_no_improve = 0
+            epoch_rows: List[dict] = []
+            epoch_durations_ms: List[float] = []
+            final_train_loss = 0.0
+
+            train_t0 = time.perf_counter()
+            for epoch in range(1, self.epochs + 1):
+                ep_t0 = time.perf_counter()
+
+                tr_loss_t, tr_cm_t = _run_train_epoch()
+                val_loss_t, val_cm_t = _run_val_epoch()
+
+                train_loss = float(tr_loss_t.numpy())
+                val_loss = float(val_loss_t.numpy())
+                ep_ms = (time.perf_counter() - ep_t0) * 1000.0
+                epoch_durations_ms.append(ep_ms)
+                final_train_loss = train_loss
+
+                if not math.isfinite(train_loss) or not math.isfinite(val_loss):
+                    break
+
+                tr_cm = tr_cm_t.numpy()
+                val_cm = val_cm_t.numpy()
+
+                train_macro, _, _, _ = self._class_f1_stats_from_cm(tr_cm)
+                val_macro, val_min_c, val_std, val_bal = self._class_f1_stats_from_cm(val_cm)
+
+                ema_raw = self.ema_alpha * val_bal + (1.0 - self.ema_alpha) * ema_raw
+                ema_bal = ema_raw / (1.0 - (1.0 - self.ema_alpha) ** epoch)
+
+                is_best = (ema_bal > best_ema_bal + 1e-5) or (
+                    abs(ema_bal - best_ema_bal) <= 1e-5 and val_loss < best_val_loss
+                )
+                if is_best:
+                    best_ema_bal = ema_bal
+                    best_val_macro = val_macro
+                    best_val_min_c = val_min_c
+                    best_val_std = val_std
+                    best_val_loss = val_loss
+                    best_epoch = epoch
+                    epochs_no_improve = 0
+                    model.save_weights(repo.getCheckpointPath())
+                    model_cfg.epochsTrained = epoch
+                    repo.saveConfig(model_cfg, in_channels=in_channels)
+                else:
+                    epochs_no_improve += 1
+
+                epoch_rows.append(
+                    {
+                        "run_id": run_id,
+                        "stage": spec.stage,
+                        "experiment_name": spec.name,
+                        "seed": spec.seed,
+                        "denoise_method": spec.denoise_method,
+                        "edge_filter": spec.edge_filter,
+                        "contrast_method": spec.contrast_method,
+                        "intensity_norm": spec.intensity_norm,
+                        "feature_channels": spec.feature_channels,
+                        "pipeline_signature": spec.pipeline_signature(),
+                        "epoch": epoch,
+                        "is_best_epoch": int(is_best),
+                        "duration_ms": round(ep_ms, 2),
+                        "train_loss": round(_fin(train_loss), 6),
+                        "train_macro_f1": round(train_macro, 6),
+                        "val_loss": round(_fin(val_loss), 6),
+                        "val_macro_f1": round(val_macro, 6),
+                        "val_min_class_f1": round(val_min_c, 6),
+                        "val_f1_std": round(val_std, 6),
+                        "val_ema_balanced_f1": round(ema_bal, 6),
+                    }
                 )
 
-            return loss_sum / tf.cast(tf.maximum(1, batches), tf.float64), cm
-
-        @tf.function
-        def _run_val_epoch():
-            loss_sum = tf.constant(0.0, dtype=tf.float64)
-            batches = tf.constant(0, dtype=tf.int32)
-            cm = tf.zeros((n_classes, n_classes), dtype=tf.int64)
-
-            for start in tf.range(0, n_val_total, batch_size):
-                end = tf.minimum(start + batch_size, n_val_total)
-                bx = X_val_t[start:end]
-                by = y_val_t[start:end]
-                logits = model(bx, training=False)
-                loss = ce_loss(tf.one_hot(by, depth=n_classes), logits)
-
-                loss_sum += tf.cast(loss, tf.float64)
-                batches += 1
-                preds = tf.argmax(logits, axis=-1, output_type=tf.int32)
-                cm += tf.math.confusion_matrix(
-                    by, preds, num_classes=n_classes, dtype=tf.int64
+                self._log(
+                    f"      ep {epoch:02d}/{self.epochs:02d} ({ep_ms:5.0f}ms) | "
+                    f"tr_loss={train_loss:.4f} | val_f1={val_macro:.4f} "
+                    f"min_c={val_min_c:.4f} f1_ema={ema_bal:.4f}{'*' if is_best else ''}",
+                    level=2,
                 )
 
-            return loss_sum / tf.cast(tf.maximum(1, batches), tf.float64), cm
+                if epoch >= 10 and epochs_no_improve >= self.patience:
+                    break
 
-        best_ema_bal = -1.0
-        best_val_macro = -1.0
-        best_val_min_c = -1.0
-        best_val_std = 0.0
-        best_val_loss = float("inf")
-        best_epoch = 0
-        ema_raw = 0.0
-        epochs_no_improve = 0
-        epoch_rows: List[dict] = []
-        epoch_durations_ms: List[float] = []
-        final_train_loss = 0.0
+            if best_epoch == 0:
+                raise RuntimeError(
+                    f"Training diverged for {spec.stage}/{spec.name} (seed={spec.seed}); no finite checkpoint saved."
+                )
 
-        train_t0 = time.perf_counter()
-        for epoch in range(1, self.epochs + 1):
-            ep_t0 = time.perf_counter()
+            train_time_s = time.perf_counter() - train_t0
+            epochs_completed = len(epoch_rows)
 
-            tr_loss_t, tr_cm_t = _run_train_epoch()
-            val_loss_t, val_cm_t = _run_val_epoch()
-
-            train_loss = float(tr_loss_t.numpy())
-            val_loss = float(val_loss_t.numpy())
-            tr_cm = tr_cm_t.numpy()
-            val_cm = val_cm_t.numpy()
-
-            train_macro, _, _, _ = self._class_f1_stats_from_cm(tr_cm)
-            val_macro, val_min_c, val_std, val_bal = self._class_f1_stats_from_cm(val_cm)
-
-            ema_raw = self.ema_alpha * val_bal + (1.0 - self.ema_alpha) * ema_raw
-            ema_bal = ema_raw / (1.0 - (1.0 - self.ema_alpha) ** epoch)
-
-            ep_ms = (time.perf_counter() - ep_t0) * 1000.0
-            epoch_durations_ms.append(ep_ms)
-            final_train_loss = train_loss
-
-            is_best = (ema_bal > best_ema_bal + 1e-5) or (
-                abs(ema_bal - best_ema_bal) <= 1e-5 and val_loss < best_val_loss
-            )
-            if is_best:
-                best_ema_bal = ema_bal
-                best_val_macro = val_macro
-                best_val_min_c = val_min_c
-                best_val_std = val_std
-                best_val_loss = val_loss
-                best_epoch = epoch
-                epochs_no_improve = 0
-                model.save_weights(repo.getCheckpointPath())
-                model_cfg.epochsTrained = epoch
-                repo.saveConfig(model_cfg, in_channels=in_channels)
+            if include_test and X_test is not None and y_test is not None:
+                best_model = repo.loadModel(
+                    model_cfg, in_channels=in_channels, dropout_rate=self.dropout_rate
+                )
+                test_metrics = self._evaluate_test_set(best_model, X_test, y_test)
             else:
-                epochs_no_improve += 1
+                test_metrics = self._empty_test_metrics()
 
-            epoch_rows.append(
-                {
-                    "run_id": run_id,
-                    "stage": spec.stage,
-                    "experiment_name": spec.name,
-                    "seed": spec.seed,
-                    "denoise_method": spec.denoise_method,
-                    "edge_filter": spec.edge_filter,
-                    "contrast_method": spec.contrast_method,
-                    "intensity_norm": spec.intensity_norm,
-                    "feature_channels": spec.feature_channels,
-                    "pipeline_signature": spec.pipeline_signature(),
-                    "epoch": epoch,
-                    "is_best_epoch": int(is_best),
-                    "duration_ms": round(ep_ms, 2),
-                    "train_loss": round(train_loss, 6),
-                    "train_macro_f1": round(train_macro, 6),
-                    "val_loss": round(val_loss, 6),
-                    "val_macro_f1": round(val_macro, 6),
-                    "val_min_class_f1": round(val_min_c, 6),
-                    "val_f1_std": round(val_std, 6),
-                    "val_ema_balanced_f1": round(ema_bal, 6),
-                }
-            )
+            summary_row = {
+                "run_id": run_id,
+                "stage": spec.stage,
+                "experiment_name": spec.name,
+                "seed": spec.seed,
+                "train_per_class": effective_tpc,
+                "val_total": int(X_val.shape[0]),
+                "crop_to_brain": int(spec.crop_to_brain),
+                "n4_bias": int(spec.n4_bias),
+                "input_size": int(spec.input_size),
+                "aug_copies": int(spec.aug_copies),
+                "aug_preset": spec.aug_preset,
+                "denoise_method": spec.denoise_method,
+                "edge_filter": spec.edge_filter,
+                "contrast_method": spec.contrast_method,
+                "intensity_norm": spec.intensity_norm,
+                "feature_channels": spec.feature_channels,
+                "foreground_zscore": int(spec.foreground_zscore),
+                "pipeline_signature": spec.pipeline_signature(),
+                "epochs_completed": epochs_completed,
+                "best_epoch": best_epoch,
+                "train_time_s": round(train_time_s, 3),
+                "mean_epoch_ms": round(float(np.mean(epoch_durations_ms)), 2),
+                "parameter_count": int(model_cfg.parameterCount),
+                "final_train_loss": round(_fin(final_train_loss), 6),
+                "best_val_loss": round(_fin(best_val_loss), 6),
+                "best_val_macro_f1": round(best_val_macro, 6),
+                "best_val_min_class_f1": round(best_val_min_c, 6),
+                "best_val_f1_std": round(best_val_std, 6),
+                "best_val_ema_balanced_f1": round(best_ema_bal, 6),
+                **test_metrics,
+            }
 
-            self._log(
-                f"      ep {epoch:02d}/{self.epochs:02d} ({ep_ms:5.0f}ms) | "
-                f"tr_loss={train_loss:.4f} | val_f1={val_macro:.4f} "
-                f"min_c={val_min_c:.4f} f1_ema={ema_bal:.4f}{'*' if is_best else ''}",
-                level=2,
-            )
-
-            if epoch >= 10 and epochs_no_improve >= self.patience:
-                break
-
-        train_time_s = time.perf_counter() - train_t0
-        epochs_completed = len(epoch_rows)
-
-        if include_test and X_test is not None and y_test is not None:
-            best_model = repo.loadModel(model_cfg, in_channels=in_channels)
-            test_metrics = self._evaluate_test_set(best_model, X_test, y_test)
-        else:
-            test_metrics = self._empty_test_metrics()
-
-        summary_row = {
-            "run_id": run_id,
-            "stage": spec.stage,
-            "experiment_name": spec.name,
-            "seed": spec.seed,
-            "train_per_class": self.train_per_class,
-            "val_total": int(X_val.shape[0]),
-            "crop_to_brain": int(spec.crop_to_brain),
-            "n4_bias": int(spec.n4_bias),
-            "input_size": int(spec.input_size),
-            "aug_copies": int(spec.aug_copies),
-            "aug_preset": spec.aug_preset,
-            "denoise_method": spec.denoise_method,
-            "edge_filter": spec.edge_filter,
-            "contrast_method": spec.contrast_method,
-            "intensity_norm": spec.intensity_norm,
-            "feature_channels": spec.feature_channels,
-            "foreground_zscore": int(spec.foreground_zscore),
-            "pipeline_signature": spec.pipeline_signature(),
-            "epochs_completed": epochs_completed,
-            "best_epoch": best_epoch,
-            "train_time_s": round(train_time_s, 3),
-            "mean_epoch_ms": round(float(np.mean(epoch_durations_ms)), 2),
-            "parameter_count": int(model_cfg.parameterCount),
-            "final_train_loss": round(final_train_loss, 6),
-            "best_val_loss": round(best_val_loss, 6),
-            "best_val_macro_f1": round(best_val_macro, 6),
-            "best_val_min_class_f1": round(best_val_min_c, 6),
-            "best_val_f1_std": round(best_val_std, 6),
-            "best_val_ema_balanced_f1": round(best_ema_bal, 6),
-            **test_metrics,
-        }
-
-        self._append_csv_rows(self.epoch_csv, self.EPOCH_CSV_FIELDS, epoch_rows)
-        self._append_csv_rows(self.output_csv, self.CSV_FIELDS, [summary_row])
-        self._register_completed_row(summary_row)
-
-        del model, optimizer, X_train_t, y_train_t, X_val_t, y_val_t
-        del X_train, X_val, X_test
-        tf.keras.backend.clear_session()
-        gc.collect()
-        return summary_row
+            self._append_csv_rows(self.epoch_csv, self.EPOCH_CSV_FIELDS, epoch_rows)
+            self._append_csv_rows(self.output_csv, self.CSV_FIELDS, [summary_row])
+            self._register_completed_row(summary_row)
+            return summary_row
+        finally:
+            del best_model, model, optimizer, X_train_t, y_train_t, X_val_t, y_val_t
+            del X_train, X_val, X_test
+            tf.keras.backend.clear_session()
+            gc.collect()
 
     def _evaluate_test_set(
         self, model: CNNClassifier, X_test: np.ndarray, y_test: np.ndarray
@@ -2151,7 +2506,9 @@ class Testbench:
         exact_key = (spec.stage, spec.name, int(spec.seed))
         if exact_key in self._completed_runs:
             row = self._completed_runs[exact_key]
-            if not include_test or int(row.get("test_total", 0)) > 0:
+            if self._row_matches_spec(row, spec) and (
+                not include_test or int(row.get("test_total", 0)) > 0
+            ):
                 ema = float(row["best_val_ema_balanced_f1"])
                 if include_test:
                     tf1 = float(row["test_macro_f1"])
@@ -2171,56 +2528,74 @@ class Testbench:
         sig_key = (spec.config_signature(), int(spec.seed))
         if sig_key in self._completed_by_sig:
             prior = self._completed_by_sig[sig_key]
-            if (
-                include_test
-                and int(prior.get("test_total", 0)) == 0
-                and sig_key in self._run_dirs_by_sig
-            ):
-                self._run_counter += 1
-                run_id = self._run_counter
-                self._log(
-                    f"\n[RUN {run_id:02d}] {spec.stage} :: {spec.name} (seed={spec.seed}) [test eval on saved weights]"
-                )
-                split = self.build_stratified_split(spec.seed)
-                _, _, _, _, X_test, y_test, _, _ = self._prepare_split_arrays(
-                    split, spec, include_test=True
-                )
-                repo = _ExperimentRepository(self._run_dirs_by_sig[sig_key])
-                best_model = repo.loadModel(in_channels=spec.num_channels())
-                test_metrics = self._evaluate_test_set(best_model, X_test, y_test)
+            if self._row_matches_spec(prior, spec):
+                if (
+                    include_test
+                    and int(prior.get("test_total", 0)) == 0
+                    and sig_key in self._run_dirs_by_sig
+                ):
+                    self._run_counter += 1
+                    run_id = self._run_counter
+                    self._log(
+                        f"\n[RUN {run_id:02d}] {spec.stage} :: {spec.name} (seed={spec.seed}) [test eval on saved weights]"
+                    )
+                    split = self._resolve_split_for_seed(spec.seed)
+                    _, _, _, _, X_test, y_test, _, _ = self._prepare_split_arrays(
+                        split, spec, include_test=True
+                    )
+                    repo = _ExperimentRepository(self._run_dirs_by_sig[sig_key])
+                    best_model = None
+                    try:
+                        best_model = repo.loadModel(
+                            in_channels=spec.num_channels(),
+                            dropout_rate=self.dropout_rate,
+                        )
+                        test_metrics = self._evaluate_test_set(best_model, X_test, y_test)
+                    finally:
+                        del best_model
+                        tf.keras.backend.clear_session()
+                        gc.collect()
 
-                cloned = dict(prior)
-                cloned["run_id"] = run_id
-                cloned["stage"] = spec.stage
-                cloned["experiment_name"] = spec.name
-                cloned.update(test_metrics)
-                self._append_csv_rows(self.output_csv, self.CSV_FIELDS, [cloned])
-                self._register_completed_row(cloned)
+                    cloned = dict(prior)
+                    cloned["run_id"] = run_id
+                    cloned["stage"] = spec.stage
+                    cloned["experiment_name"] = spec.name
+                    cloned.update(test_metrics)
+                    self._append_csv_rows(self.output_csv, self.CSV_FIELDS, [cloned])
+                    self._register_completed_row(cloned)
 
-                tf1 = float(cloned["test_macro_f1"])
-                cmp_str = self._format_test_comparison(spec.name, int(spec.seed), tf1)
-                self._log(
-                    f"  -> Test F1={tf1:.4f} | min_c={cloned['test_min_class_f1']:.4f} | "
-                    f"MCC={cloned['test_mcc']:.4f} | {cmp_str}"
-                )
-                return cloned
+                    tf1 = float(cloned["test_macro_f1"])
+                    cmp_str = self._format_test_comparison(spec.name, int(spec.seed), tf1)
+                    self._log(
+                        f"  -> Test F1={tf1:.4f} | min_c={cloned['test_min_class_f1']:.4f} | "
+                        f"MCC={cloned['test_mcc']:.4f} | {cmp_str}"
+                    )
+                    return cloned
 
-            if not include_test or int(prior.get("test_total", 0)) > 0:
-                self._run_counter += 1
-                cloned = dict(prior)
-                cloned["run_id"] = self._run_counter
-                cloned["stage"] = spec.stage
-                cloned["experiment_name"] = spec.name
-                self._append_csv_rows(self.output_csv, self.CSV_FIELDS, [cloned])
-                self._register_completed_row(cloned)
+                if not include_test or int(prior.get("test_total", 0)) > 0:
+                    self._run_counter += 1
+                    cloned = dict(prior)
+                    cloned["run_id"] = self._run_counter
+                    cloned["stage"] = spec.stage
+                    cloned["experiment_name"] = spec.name
+                    self._append_csv_rows(self.output_csv, self.CSV_FIELDS, [cloned])
+                    self._register_completed_row(cloned)
 
-                ema = float(cloned["best_val_ema_balanced_f1"])
-                cmp_str = self._format_val_comparison(spec.name, ema)
-                self._log(
-                    f"  [REUSED] {spec.stage}/{spec.name} (s={spec.seed}) -> "
-                    f"f1_ema={ema:.4f} | {cmp_str}"
-                )
-                return cloned
+                    ema = float(cloned["best_val_ema_balanced_f1"])
+                    if include_test:
+                        tf1 = float(cloned["test_macro_f1"])
+                        cmp_str = self._format_test_comparison(spec.name, int(spec.seed), tf1)
+                        self._log(
+                            f"  [REUSED] {spec.stage}/{spec.name} (s={spec.seed}) -> "
+                            f"test_f1={tf1:.4f} | {cmp_str}"
+                        )
+                    else:
+                        cmp_str = self._format_val_comparison(spec.name, ema)
+                        self._log(
+                            f"  [REUSED] {spec.stage}/{spec.name} (s={spec.seed}) -> "
+                            f"f1_ema={ema:.4f} | {cmp_str}"
+                        )
+                    return cloned
 
         self._run_counter += 1
         run_id = self._run_counter
@@ -2260,7 +2635,7 @@ class Testbench:
 
         self._log(f"\n--- {title} ---")
         self._log(
-            f"{'Rank':<5} {'Slot/Stage':<12} {'Config':<26} {'Val F1':>8} "
+            f"{'Rank':<5} {'Slot/Stage':<12} {'Config':<42} {'Val F1':>8} "
             f"{'Min-C F1':>9} {'f1_ema':>8} {'Δ Base':>9} {'Δ Max':>9} {'BestEp':>7}"
         )
         for rank, (slot, name, row) in enumerate(ranked, start=1):
@@ -2269,64 +2644,77 @@ class Testbench:
             mc = float(row["best_val_min_class_f1"])
             ep = int(row["best_epoch"])
             self._log(
-                f"{rank:<5} {slot:<12} {name:<26} {vf1:8.4f} {mc:9.4f} "
+                f"{rank:<5} {slot:<12} {name:<42} {vf1:8.4f} {mc:9.4f} "
                 f"{ema:8.4f} {ema - base_ema:+9.4f} {ema - global_max_ema:+9.4f} {ep:7d}"
             )
 
     def run(self) -> None:
         primary_seed = self.seeds[0]
+        split_p = self._resolve_split_for_seed(primary_seed)
+        tr_recs, va_recs, _ = _extract_split_records(split_p)
+        use_aug = self.aug_copies > 0 and self.aug_preset.strip().lower() != "none"
+        eff_train_epoch = len(tr_recs) * ((self.aug_copies + 1) if use_aug else 1)
+
         self._log(
-            f"=== NeuroLens Domain MRI Filter & Combination Testbench ({self.num_workers} CPU workers) ===\n"
-            f"Single Baseline: {self.BASELINE_NAME} (aug_copies={self.aug_copies}, mri_full) | "
-            f"Primary seed: {primary_seed} | Verification seeds: {self.seeds}\n"
+            f"=== NeuroLens 10-Filter MRI Ablation & Smart Combination Testbench ({self.num_workers} CPU workers) ===\n"
+            f"Baseline: {self.BASELINE_NAME} (crop={int(self.crop_to_brain)}, n4={int(self.n4_bias)}, "
+            f"fg_z={int(self.foreground_zscore)}, aug_copies={self.aug_copies}, {self.aug_preset})\n"
+            f"Data: {'ALL AVAILABLE' if self.all_data else f'per_class={self.train_per_class}'} "
+            f"(train={len(tr_recs)}, val={len(va_recs)}, {eff_train_epoch} samples/epoch) | "
+            f"Seeds: {self.seeds}\n"
             f"Metrics CSV: {self.output_csv} | Stats CSV: {self.stats_csv}"
         )
-        self._log("\n=== Stage 1: Reference Baseline & Domain MRI Filter Screen (1_filters) ===")
+        self._log("\n=== Stage 1: Clean Baseline + Isolated 10-Filter Screen (1_filters) ===")
         baseline_spec = ExperimentSpec(
             stage="1_filters",
             name=self.BASELINE_NAME,
-            crop_to_brain=True,
-            n4_bias=True,
+            crop_to_brain=self.crop_to_brain,
+            n4_bias=self.n4_bias,
             input_size=self.input_size,
             aug_copies=self.aug_copies,
-            aug_preset="mri_full",
-            denoise_method="median",
+            aug_preset=self.aug_preset,
+            denoise_method="none",
             intensity_norm="none",
-            contrast_method="CLAHE_2.0_8",
+            contrast_method="none",
             edge_filter="none",
             feature_channels="none",
-            foreground_zscore=True,
+            foreground_zscore=self.foreground_zscore,
             seed=primary_seed,
         )
 
         base_row = self._run_or_reuse_spec(baseline_spec, include_test=False)
         base_ema = float(base_row["best_val_ema_balanced_f1"])
 
-        slot_candidates: Dict[str, List[tuple[str, dict]]] = {
-            "X_denoise": [
-                ("X1_susan", {"denoise_method": "SUSAN"}),
-                ("X2_gif", {"denoise_method": "GIF"}),
-                ("X3_wavelet", {"denoise_method": "wavelet"}),
+        # Each tuple: (experiment_name, short_tag, spec_patch)
+        slot_candidates: Dict[str, List[tuple[str, str, dict]]] = {
+            "D_denoise": [
+                ("D1_median", "median", {"denoise_method": "median"}),
+                ("D2_nlm", "nlm", {"denoise_method": "NLM"}),
+                ("D3_susan", "susan", {"denoise_method": "SUSAN"}),
             ],
-            "Y_harmonize": [
-                ("Y1_pct_0.5_99.9", {"intensity_norm": "percentile_clip"}),
-                ("Y2_whitestripe", {"intensity_norm": "WhiteStripe"}),
-                ("Y3_nyul", {"intensity_norm": "Nyul"}),
+            "I_norm": [
+                ("I1_nyul", "nyul", {"intensity_norm": "Nyul"}),
             ],
-            "Z_contrast": [
-                (
-                    "Z1_tophat_bottomhat",
-                    {"edge_filter": "TopHatBottomHat", "contrast_method": "CLAHE_1.0_8"},
-                ),
+            "C_local": [
+                ("C1_clahe", "clahe", {"contrast_method": "CLAHE_2.0_8"}),
             ],
-            "W_channels": [
-                ("W1_plus_lbp", {"feature_channels": "lbp"}),
-                ("W2_plus_log", {"feature_channels": "log"}),
-                ("W3_plus_lbp_log", {"feature_channels": "lbp_log"}),
+            "C_global": [
+                ("C2_gamma_0.7", "gamma0.7", {"contrast_method": "gamma_0.7"}),
+                ("C3_gamma_1.3", "gamma1.3", {"contrast_method": "gamma_1.3"}),
+                ("C4_log", "log", {"contrast_method": "log"}),
+            ],
+            "S_struct": [
+                ("S1_unsharp_mask", "unsharp", {"edge_filter": "unsharp_mask"}),
+                ("S2_white_tophat", "tophat", {"edge_filter": "white_tophat"}),
+            ],
+            "E_channel": [
+                ("E1_sobel", "sobel", {"feature_channels": "sobel"}),
             ],
         }
 
-        stage1_entries: List[tuple[str, str, dict]] = [("Baseline", self.BASELINE_NAME, base_row)]
+        stage1_entries: List[tuple[str, str, dict]] = [
+            ("Baseline", self.BASELINE_NAME, base_row)
+        ]
         leaderboard: List[tuple[float, str, ExperimentSpec]] = [
             (base_ema, self.BASELINE_NAME, baseline_spec)
         ]
@@ -2334,7 +2722,7 @@ class Testbench:
 
         for slot_name, cands in slot_candidates.items():
             best_in_slot: tuple[str, dict, float, ExperimentSpec] | None = None
-            for cand_name, patch in cands:
+            for cand_name, short_tag, patch in cands:
                 cand_spec = replace(
                     baseline_spec,
                     stage="1_filters",
@@ -2342,33 +2730,126 @@ class Testbench:
                     seed=primary_seed,
                     **patch,
                 )
-                row = self._run_or_reuse_spec(cand_spec, include_test=False)
+                try:
+                    row = self._run_or_reuse_spec(cand_spec, include_test=False)
+                except Exception as exc:
+                    self._log(f"  [FAILED] {cand_spec.stage}/{cand_spec.name}: {exc!r}")
+                    tf.keras.backend.clear_session()
+                    gc.collect()
+                    continue
                 ema = float(row["best_val_ema_balanced_f1"])
                 stage1_entries.append((slot_name, cand_name, row))
                 leaderboard.append((ema, cand_name, cand_spec))
                 if best_in_slot is None or ema > best_in_slot[2]:
-                    best_in_slot = (cand_name, patch, ema, cand_spec)
+                    best_in_slot = (short_tag, patch, ema, cand_spec)
             if best_in_slot is not None:
                 slot_best[slot_name] = best_in_slot
 
-        self._print_stage_table("Stage 1 Filter Leaderboard (seed=42)", stage1_entries)
+        self._print_stage_table(
+            f"Stage 1 Filter Leaderboard (seed={primary_seed})", stage1_entries
+        )
 
-        self._log("\n=== Stage 2: Cross-Slot Synergistic Filter Combinations (2_combos) ===")
-        nx, px, _, _ = slot_best["X_denoise"]
-        ny, py, _, _ = slot_best["Y_harmonize"]
-        nz, pz, _, _ = slot_best["Z_contrast"]
-        nw, pw, _, _ = slot_best["W_channels"]
+        self._log("\n=== Stage 2: Smart Cross-Role Filter Combinations (2_combos) ===")
+        d_info = slot_best.get("D_denoise")
+        i_info = slot_best.get("I_norm")
+        cl_info = slot_best.get("C_local")
+        cg_info = slot_best.get("C_global")
+        s_info = slot_best.get("S_struct")
+        e_info = slot_best.get("E_channel")
+
+        nyul_patch = {"intensity_norm": "Nyul"}
+        clahe_patch = {"contrast_method": "CLAHE_2.0_8"}
+        unsharp_patch = {"edge_filter": "unsharp_mask"}
+        tophat_patch = {"edge_filter": "white_tophat"}
+        sobel_patch = {"feature_channels": "sobel"}
+        median_patch = {"denoise_method": "median"}
 
         combo_specs_raw: List[tuple[str, dict]] = [
-            (f"{nx}+{ny}", {**px, **py}),
-            (f"{ny}+{nz}", {**py, **pz}),
-            (f"{nx}+{nw}", {**px, **pw}),
-            (f"{ny}+{nw}", {**py, **pw}),
-            (f"{nx}+{ny}+{nw}", {**px, **py, **pw}),
-            (f"{nx}+{ny}+{nz}+{nw}", {**px, **py, **pz, **pw}),
+            # Direct audit of the hard-coded filter pair from prior activation runs
+            ("median+clahe", {**median_patch, **clahe_patch}),
+            ("median+nyul+clahe", {**median_patch, **nyul_patch, **clahe_patch}),
+            # Core Nyul-anchored cross-role synergies
+            ("nyul+clahe", {**nyul_patch, **clahe_patch}),
+            ("nyul+sobel", {**nyul_patch, **sobel_patch}),
+            # Complementary spatial & local-contrast pairings
+            ("tophat+clahe", {**tophat_patch, **clahe_patch}),
+            ("clahe+unsharp", {**clahe_patch, **unsharp_patch}),
         ]
 
-        stage2_entries: List[tuple[str, str, dict]] = [("Baseline", self.BASELINE_NAME, base_row)]
+        if d_info is not None:
+            td, pd, _, _ = d_info
+            combo_specs_raw.extend(
+                [
+                    (f"{td}+nyul", {**pd, **nyul_patch}),
+                    (f"{td}+clahe", {**pd, **clahe_patch}),
+                    (f"{td}+sobel", {**pd, **sobel_patch}),
+                    (f"{td}+nyul+clahe", {**pd, **nyul_patch, **clahe_patch}),
+                    (f"{td}+nyul+clahe+sobel", {**pd, **nyul_patch, **clahe_patch, **sobel_patch}),
+                    (
+                        f"{td}+nyul+tophat+clahe",
+                        {**pd, **nyul_patch, **tophat_patch, **clahe_patch},
+                    ),
+                ]
+            )
+            if s_info is not None:
+                ts, ps, _, _ = s_info
+                combo_specs_raw.extend(
+                    [
+                        (f"{td}+{ts}", {**pd, **ps}),
+                        (f"{td}+nyul+{ts}", {**pd, **nyul_patch, **ps}),
+                    ]
+                )
+
+        if cg_info is not None:
+            tcg, pcg, _, _ = cg_info
+            cg_val = pcg["contrast_method"]
+            combo_specs_raw.extend(
+                [
+                    (f"nyul+{tcg}", {**nyul_patch, **pcg}),
+                    (f"{tcg}+clahe", {"contrast_method": f"{cg_val}+CLAHE_2.0_8"}),
+                ]
+            )
+
+        if s_info is not None:
+            ts, ps, _, _ = s_info
+            combo_specs_raw.append((f"nyul+{ts}", {**nyul_patch, **ps}))
+
+        # Data-driven winning stack (excludes any role that hurt Stage 1 vs baseline)
+        win_tags: List[str] = []
+        win_patch: dict = {}
+        if d_info is not None and d_info[2] >= base_ema - 1e-4:
+            win_tags.append(d_info[0])
+            win_patch.update(d_info[1])
+        if i_info is not None and i_info[2] >= base_ema - 1e-4:
+            win_tags.append(i_info[0])
+            win_patch.update(i_info[1])
+
+        contrast_chain: List[str] = []
+        if cg_info is not None and cg_info[2] >= base_ema - 1e-4:
+            win_tags.append(cg_info[0])
+            contrast_chain.append(cg_info[1]["contrast_method"])
+        if cl_info is not None and (
+            cl_info[2] >= base_ema - 1e-4 or not contrast_chain
+        ):
+            win_tags.append(cl_info[0])
+            contrast_chain.append(cl_info[1]["contrast_method"])
+        if contrast_chain:
+            win_patch["contrast_method"] = "+".join(contrast_chain)
+
+        if s_info is not None and s_info[2] >= base_ema - 1e-4:
+            win_tags.append(s_info[0])
+            win_patch.update(s_info[1])
+
+        if len(win_tags) >= 2:
+            combo_specs_raw.append(("+".join(win_tags), dict(win_patch)))
+            if e_info is not None:
+                combo_specs_raw.append(
+                    ("+".join(win_tags + [e_info[0]]), {**win_patch, **e_info[1]})
+                )
+
+        stage2_entries: List[tuple[str, str, dict]] = [
+            ("Baseline", self.BASELINE_NAME, base_row)
+        ]
         seen_combo_sigs = {baseline_spec.config_signature()}
         for _, _, _, sp in slot_best.values():
             seen_combo_sigs.add(sp.config_signature())
@@ -2384,13 +2865,20 @@ class Testbench:
             if combo_spec.config_signature() in seen_combo_sigs:
                 continue
             seen_combo_sigs.add(combo_spec.config_signature())
-            row = self._run_or_reuse_spec(combo_spec, include_test=False)
+            try:
+                row = self._run_or_reuse_spec(combo_spec, include_test=False)
+            except Exception as exc:
+                self._log(f"  [FAILED] {combo_spec.stage}/{combo_spec.name}: {exc!r}")
+                tf.keras.backend.clear_session()
+                gc.collect()
+                continue
             ema = float(row["best_val_ema_balanced_f1"])
             stage2_entries.append(("Combo", combo_name, row))
             leaderboard.append((ema, combo_name, combo_spec))
 
         self._print_stage_table(
-            "Stage 2 Combination vs Baseline Leaderboard (seed=42)", stage2_entries
+            f"Stage 2 Combination vs Baseline Leaderboard (seed={primary_seed})",
+            stage2_entries,
         )
 
         unique_finalists: List[tuple[str, ExperimentSpec]] = [
@@ -2399,7 +2887,7 @@ class Testbench:
         seen_final_sigs = {baseline_spec.config_signature()}
 
         for _, label, spec in sorted(leaderboard, key=lambda x: x[0], reverse=True):
-            if len(unique_finalists) >= 4:
+            if len(unique_finalists) >= self.verify_top_k:
                 break
             sig = spec.config_signature()
             if sig not in seen_final_sigs:
@@ -2410,6 +2898,7 @@ class Testbench:
             f"\n=== Stage 3: Multi-Seed Held-Out Test Verification "
             f"({len(unique_finalists)} configs x {len(self.seeds)} seeds) ==="
         )
+        verify_rows: dict[tuple[str, int], dict] = {}
         for label, proto_spec in unique_finalists:
             for s in self.seeds:
                 verify_spec = replace(
@@ -2418,28 +2907,46 @@ class Testbench:
                     name=label,
                     seed=s,
                 )
-                self._run_or_reuse_spec(verify_spec, include_test=True)
+                try:
+                    verify_rows[(label, int(s))] = self._run_or_reuse_spec(
+                        verify_spec, include_test=True
+                    )
+                except Exception as exc:
+                    self._log(
+                        f"  [FAILED] {verify_spec.stage}/{verify_spec.name} (s={s}): {exc!r}"
+                    )
+                    tf.keras.backend.clear_session()
+                    gc.collect()
 
-        self.run_statistical_analysis(unique_finalists)
+        self.run_statistical_analysis(unique_finalists, verify_rows=verify_rows)
         self._log(
             f"\n=== Complete in {self._suite_elapsed_str()} | "
             f"Op cache hits={self._op_cache_hits}, misses={self._op_cache_misses} ==="
         )
 
     def run_statistical_analysis(
-        self, finalists: List[tuple[str, ExperimentSpec]]
+        self,
+        finalists: List[tuple[str, ExperimentSpec]],
+        verify_rows: dict[tuple[str, int], dict] | None = None,
     ) -> None:
         if len(self.seeds) < 2:
             self._log("[STATS] Need >= 2 seeds for paired hypothesis tests.")
             return
 
-        by_name_seed: dict[tuple[str, int], dict] = {
-            (row["experiment_name"], int(row["seed"])): row
-            for row in self._completed_runs.values()
-            if row["stage"] == "3_verify"
-        }
+        if verify_rows is not None:
+            by_name_seed = dict(verify_rows)
+        else:
+            by_name_seed = {
+                (row["experiment_name"], int(row["seed"])): row
+                for row in self._completed_runs.values()
+                if row["stage"] == "3_verify"
+            }
 
         base_name = finalists[0][0]
+        if not all((base_name, s) in by_name_seed for s in self.seeds):
+            self._log(f"[STATS] Missing baseline '{base_name}' across all seeds; skipping.")
+            return
+
         base_f1 = np.array(
             [float(by_name_seed[(base_name, s)]["test_macro_f1"]) for s in self.seeds]
         )
@@ -2461,9 +2968,24 @@ class Testbench:
             "test_mcc_std",
             "mean_train_time_s",
         ]
+        t_crit_table = {
+            2: 12.706,
+            3: 4.303,
+            4: 3.182,
+            5: 2.776,
+            6: 2.571,
+            7: 2.447,
+            8: 2.365,
+            9: 2.306,
+            10: 2.262,
+        }
         stat_rows: List[dict] = []
 
         for label, _ in finalists:
+            if not all((label, s) in by_name_seed for s in self.seeds):
+                self._log(f"[STATS] Skipping '{label}': incomplete seeds.")
+                continue
+
             f1_arr = np.array(
                 [float(by_name_seed[(label, s)]["test_macro_f1"]) for s in self.seeds]
             )
@@ -2499,7 +3021,7 @@ class Testbench:
                 else:
                     t_stat = mean_diff / max(se, 1e-12)
                     t_pval = float(math.erfc(abs(t_stat) / math.sqrt(2.0)))
-                    t_crit = 4.303 if n == 3 else 1.96
+                    t_crit = t_crit_table.get(n, 1.96)
                     w_pval = t_pval
                 ci_lo = mean_diff - t_crit * se
                 ci_hi = mean_diff + t_crit * se
@@ -2524,19 +3046,22 @@ class Testbench:
                 }
             )
 
-        max_mean_f1 = max(r["test_f1_mean"] for r in stat_rows) if stat_rows else 0.0
+        if not stat_rows:
+            return
+
+        max_mean_f1 = max(r["test_f1_mean"] for r in stat_rows)
         for r in stat_rows:
             r["delta_f1_vs_max"] = round(r["test_f1_mean"] - max_mean_f1, 6)
 
         self._log("\n=== Stage 3 Paired Statistical & 4-Class Balance Comparison ===")
         self._log(
-            f"{'Config':<28} {'Test F1 (±SD)':>17} {'Δ Base':>9} {'Δ Max':>9} "
+            f"{'Config':<42} {'Test F1 (±SD)':>17} {'Δ Base':>9} {'Δ Max':>9} "
             f"{'p-val':>8} {'Min-C F1':>9} {'MCC':>8}"
         )
         for row in stat_rows:
             f1_str = f"{row['test_f1_mean']:.4f}±{row['test_f1_std']:.4f}"
             self._log(
-                f"{row['config_name']:<28} {f1_str:>17} "
+                f"{row['config_name']:<42} {f1_str:>17} "
                 f"{row['delta_f1_vs_baseline']:+9.4f} {row['delta_f1_vs_max']:+9.4f} "
                 f"{row['paired_t_pval']:8.4f} {row['test_min_class_f1_mean']:9.4f} "
                 f"{row['test_mcc_mean']:8.4f}"
@@ -2554,7 +3079,7 @@ class Testbench:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="NeuroLens Domain MRI Filter & Combination Testbench"
+        description="NeuroLens 10-Filter MRI Ablation & Smart Combination Testbench"
     )
     parser.add_argument("--dataset", type=str, default="../data/images")
     parser.add_argument("--output", type=str, default="results/testbench_filters_metrics.csv")
@@ -2562,15 +3087,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stats-output", type=str, default=None)
     parser.add_argument("--work-dir", type=str, default="results/testbench_filter_runs")
     parser.add_argument("--train-per-class", type=int, default=150)
-    parser.add_argument("--val-total", type=int, default=400)
+    parser.add_argument("--val-total", type=int, default=1120)
+    parser.add_argument(
+        "--all-data",
+        action="store_true",
+        help="Use all available per-class training samples",
+    )
+    parser.add_argument("--crop-to-brain", action="store_true")
+    parser.add_argument("--n4-bias", action="store_true")
+    parser.add_argument("--foreground-zscore", action="store_true")
     parser.add_argument("--input-size", type=int, default=128)
-    parser.add_argument("--aug-copies", type=int, default=8)
-    parser.add_argument("--epochs", type=int, default=35)
+    parser.add_argument("--aug-copies", type=int, default=2)
+    parser.add_argument("--aug-preset", type=str, default="mri_full")
+    parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--dropout", type=float, default=0.2)
-    parser.add_argument("--patience", type=int, default=6)
+    parser.add_argument("--dropout", type=float, default=0.25)
+    parser.add_argument("--patience", type=int, default=10)
+    parser.add_argument("--verify-top-k", type=int, default=4)
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 100, 2026])
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--fresh", action="store_true")
@@ -2588,14 +3123,20 @@ def main() -> None:
         work_dir=args.work_dir,
         train_per_class=args.train_per_class,
         val_total=args.val_total,
+        all_data=args.all_data,
         input_size=args.input_size,
         aug_copies=args.aug_copies,
+        aug_preset=args.aug_preset,
+        crop_to_brain=args.crop_to_brain,
+        n4_bias=args.n4_bias,
+        foreground_zscore=args.foreground_zscore,
         epochs=args.epochs,
         batch_size=args.batch_size,
         learning_rate=args.lr,
         weight_decay=args.weight_decay,
         dropout_rate=args.dropout,
         patience=args.patience,
+        verify_top_k=args.verify_top_k,
         seeds=args.seeds,
         num_workers=args.workers,
         resume=not args.fresh,
