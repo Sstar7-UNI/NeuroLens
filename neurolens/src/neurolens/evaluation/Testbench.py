@@ -789,6 +789,7 @@ class ExperimentSpec:
     feature_channels: str = "none"   # "none" | "sobel" (legacy: "lbp", "log", "lbp_log")
     foreground_zscore: bool = False
     seed: int = 42
+    mode_tag: str = ""
 
     def num_channels(self) -> int:
         return {"none": 1, "sobel": 2, "lbp": 2, "log": 3, "lbp_log": 4}.get(
@@ -809,6 +810,7 @@ class ExperimentSpec:
         return (
             f"{self.single_channel_signature()}|"
             f"feat_ch={self.feature_channels}|fg_z={int(self.foreground_zscore)}"
+            f"{self.mode_tag}"
         )
 
     def config_signature(self) -> str:
@@ -1065,6 +1067,8 @@ class Testbench:
         num_workers: int | None = None,
         resume: bool = True,
         verbose: int = 1,
+        mixed_precision: bool = False,
+        xla: bool = False,
     ) -> None:
         self.dataset_path = dataset_path
         self.output_csv = Path(output_csv)
@@ -1108,6 +1112,11 @@ class Testbench:
         self.max_cached_tensors = int(max_cached_tensors)
         self.num_workers = max(1, int(num_workers or (os.cpu_count() or 4)))
         self.resume = bool(resume)
+        self.mixed_precision = bool(mixed_precision)
+        self.xla = bool(xla)
+        self._mode_tag = ("|mp" if self.mixed_precision else "") + (
+            "|xla" if self.xla else ""
+        )
         self.verbose = int(verbose)
 
         if cv2 is not None:
@@ -2135,6 +2144,9 @@ class Testbench:
         y_val_t = None
 
         try:
+            tf.keras.mixed_precision.set_global_policy(
+                "mixed_float16" if self.mixed_precision else "float32"
+            )
             model, model_cfg = self._build_model(spec, mean, std)
 
             X_train_t = tf.constant(X_train, dtype=tf.float32)
@@ -2160,7 +2172,32 @@ class Testbench:
                 weight_decay=self.weight_decay,
                 clipnorm=1.0,
             )
+            if self.mixed_precision:
+                optimizer = tf.keras.mixed_precision.LossScaleOptimizer(optimizer)
+            if self.mixed_precision or self.xla:
+                optimizer.build(model.trainable_variables)
             ce_loss = tf.keras.losses.CategoricalCrossentropy(from_logits=True)
+
+            @tf.function(jit_compile=True if self.xla else None)
+            def _train_step(bx, by):
+                with tf.GradientTape() as tape:
+                    logits = tf.cast(model(bx, training=True), tf.float32)
+                    loss = ce_loss(tf.one_hot(by, depth=n_classes), logits)
+                    if model.losses:
+                        loss = loss + tf.add_n(
+                            [tf.cast(v, tf.float32) for v in model.losses]
+                        )
+                    target = (
+                        optimizer.scale_loss(loss) if self.mixed_precision else loss
+                    )
+                grads = tape.gradient(target, model.trainable_variables)
+                grads_and_vars = [
+                    (g, v)
+                    for g, v in zip(grads, model.trainable_variables)
+                    if g is not None
+                ]
+                optimizer.apply_gradients(grads_and_vars)
+                return loss, logits
 
             @tf.function
             def _run_train_epoch():
@@ -2182,18 +2219,8 @@ class Testbench:
                             is_aug, self._augment_batch_gpu(bx, spec.aug_preset), bx
                         )
 
-                    with tf.GradientTape() as tape:
-                        logits = model(bx, training=True)
-                        loss = ce_loss(tf.one_hot(by, depth=n_classes), logits)
-                        if model.losses:
-                            loss = loss + tf.add_n(model.losses)
-                    grads = tape.gradient(loss, model.trainable_variables)
-                    grads_and_vars = [
-                        (g, v)
-                        for g, v in zip(grads, model.trainable_variables)
-                        if g is not None
-                    ]
-                    optimizer.apply_gradients(grads_and_vars)
+                    bx.set_shape(tf.TensorShape([None]).concatenate(X_train_t.shape[1:]))
+                    loss, logits = _train_step(bx, by)
 
                     loss_sum += tf.cast(loss, tf.float64)
                     batches += 1
@@ -2214,7 +2241,7 @@ class Testbench:
                     end = tf.minimum(start + batch_size, n_val_total)
                     bx = X_val_t[start:end]
                     by = y_val_t[start:end]
-                    logits = model(bx, training=False)
+                    logits = tf.cast(model(bx, training=False), tf.float32)
                     loss = ce_loss(tf.one_hot(by, depth=n_classes), logits)
 
                     loss_sum += tf.cast(loss, tf.float64)
@@ -2324,6 +2351,7 @@ class Testbench:
             epochs_completed = len(epoch_rows)
 
             if include_test and X_test is not None and y_test is not None:
+                tf.keras.mixed_precision.set_global_policy("float32")
                 best_model = repo.loadModel(
                     model_cfg, in_channels=in_channels, dropout_rate=self.dropout_rate
                 )
@@ -2370,6 +2398,7 @@ class Testbench:
             return summary_row
         finally:
             del best_model, model, optimizer, X_train_t, y_train_t, X_val_t, y_val_t
+            tf.keras.mixed_precision.set_global_policy("float32")
             del X_train, X_val, X_test
             tf.keras.backend.clear_session()
             gc.collect()
@@ -2503,6 +2532,7 @@ class Testbench:
     def _run_or_reuse_spec(
         self, spec: ExperimentSpec, *, include_test: bool = False
     ) -> dict:
+        spec = replace(spec, mode_tag=self._mode_tag)
         exact_key = (spec.stage, spec.name, int(spec.seed))
         if exact_key in self._completed_runs:
             row = self._completed_runs[exact_key]
@@ -3109,6 +3139,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 100, 2026])
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--fresh", action="store_true")
+    parser.add_argument(
+        "--mixed-precision",
+        action="store_true",
+        default=os.environ.get("MIXED_PRECISION") == "1",
+    )
+    parser.add_argument(
+        "--xla", action="store_true", default=os.environ.get("XLA_STEP") == "1"
+    )
     parser.add_argument("--verbose", type=int, default=1)
     return parser.parse_args()
 
@@ -3140,6 +3178,8 @@ def main() -> None:
         seeds=args.seeds,
         num_workers=args.workers,
         resume=not args.fresh,
+        mixed_precision=args.mixed_precision,
+        xla=args.xla,
         verbose=args.verbose,
     )
     tb.run()

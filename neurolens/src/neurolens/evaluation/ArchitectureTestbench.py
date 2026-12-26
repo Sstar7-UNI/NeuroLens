@@ -610,6 +610,8 @@ class ArchitectureTestbench:
         seeds: Sequence[int] = (42, 100, 2026),
         num_workers: int | None = None,
         resume: bool = True,
+        mixed_precision: bool = False,
+        xla: bool = False,
         verbose: int = 1,
     ) -> None:
         self.dataset_path = dataset_path
@@ -655,6 +657,11 @@ class ArchitectureTestbench:
         self.seeds = [int(s) for s in seeds] or [42]
         self.num_workers = max(1, int(num_workers or (os.cpu_count() or 4)))
         self.resume = bool(resume)
+        self.mixed_precision = bool(mixed_precision)
+        self.xla = bool(xla)
+        self._mode_tag = ("+mp" if self.mixed_precision else "") + (
+            "+xla" if self.xla else ""
+        )
         self.verbose = int(verbose)
 
         preset_map = {_norm_key(p.name): p for p in ARCHITECTURE_PRESETS}
@@ -1188,6 +1195,9 @@ class ArchitectureTestbench:
         y_val_t = None
 
         try:
+            tf.keras.mixed_precision.set_global_policy(
+                "mixed_float16" if self.mixed_precision else "float32"
+            )
             model, model_cfg, modern_meta, actual_params = self._build_model(
                 spec, mean, std
             )
@@ -1215,7 +1225,32 @@ class ArchitectureTestbench:
                 weight_decay=self.weight_decay,
                 clipnorm=1.0,
             )
+            if self.mixed_precision:
+                optimizer = tf.keras.mixed_precision.LossScaleOptimizer(optimizer)
+            if self.mixed_precision or self.xla:
+                optimizer.build(model.trainable_variables)
             ce_loss = tf.keras.losses.CategoricalCrossentropy(from_logits=True)
+
+            @tf.function(jit_compile=True if self.xla else None)
+            def _train_step(bx, by):
+                with tf.GradientTape() as tape:
+                    logits = tf.cast(model(bx, training=True), tf.float32)
+                    loss = ce_loss(tf.one_hot(by, depth=n_classes), logits)
+                    if model.losses:
+                        loss = loss + tf.add_n(
+                            [tf.cast(v, tf.float32) for v in model.losses]
+                        )
+                    target = (
+                        optimizer.scale_loss(loss) if self.mixed_precision else loss
+                    )
+                grads = tape.gradient(target, model.trainable_variables)
+                grads_and_vars = [
+                    (g, v)
+                    for g, v in zip(grads, model.trainable_variables)
+                    if g is not None
+                ]
+                optimizer.apply_gradients(grads_and_vars)
+                return loss, logits
 
             @tf.function
             def _run_train_epoch():
@@ -1239,18 +1274,8 @@ class ArchitectureTestbench:
                             bx,
                         )
 
-                    with tf.GradientTape() as tape:
-                        logits = model(bx, training=True)
-                        loss = ce_loss(tf.one_hot(by, depth=n_classes), logits)
-                        if model.losses:
-                            loss = loss + tf.add_n(model.losses)
-                    grads = tape.gradient(loss, model.trainable_variables)
-                    grads_and_vars = [
-                        (g, v)
-                        for g, v in zip(grads, model.trainable_variables)
-                        if g is not None
-                    ]
-                    optimizer.apply_gradients(grads_and_vars)
+                    bx.set_shape(tf.TensorShape([None]).concatenate(X_train_t.shape[1:]))
+                    loss, logits = _train_step(bx, by)
 
                     loss_sum += tf.cast(loss, tf.float64)
                     batches += 1
@@ -1271,7 +1296,7 @@ class ArchitectureTestbench:
                     end = tf.minimum(start + batch_size, n_val_total)
                     bx = X_val_t[start:end]
                     by = y_val_t[start:end]
-                    logits = model(bx, training=False)
+                    logits = tf.cast(model(bx, training=False), tf.float32)
                     loss = ce_loss(tf.one_hot(by, depth=n_classes), logits)
 
                     loss_sum += tf.cast(loss, tf.float64)
@@ -1389,6 +1414,7 @@ class ArchitectureTestbench:
             epochs_completed = len(epoch_rows)
 
             if include_test and X_test is not None and y_test is not None:
+                tf.keras.mixed_precision.set_global_policy("float32")
                 best_model = repo.loadModel(
                     spec=spec,
                     config=model_cfg,
@@ -1453,6 +1479,7 @@ class ArchitectureTestbench:
             return summary_row
         finally:
             del best_model, model, optimizer, X_train_t, y_train_t, X_val_t, y_val_t
+            tf.keras.mixed_precision.set_global_policy("float32")
             tf.keras.backend.clear_session()
             gc.collect()
 
@@ -1994,6 +2021,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 100, 2026])
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--mixed-precision", action="store_true")
+    parser.add_argument("--xla", action="store_true")
     parser.add_argument("--verbose", type=int, default=1)
     return parser.parse_args()
 
@@ -2040,6 +2069,8 @@ def main() -> None:
         seeds=args.seeds,
         num_workers=args.workers,
         resume=not args.fresh,
+        mixed_precision=args.mixed_precision,
+        xla=args.xla,
         verbose=args.verbose,
     )
     tb.run()

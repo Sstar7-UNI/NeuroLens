@@ -385,6 +385,8 @@ EMA_ALPHA="${EMA_ALPHA:-0.4}"
 VERIFY_TOP_K="${VERIFY_TOP_K:-4}"
 VERIFY_ALL="${VERIFY_ALL:-0}"
 FRESH="${FRESH:-0}"
+MIXED_PRECISION="${MIXED_PRECISION:-1}"
+XLA_STEP="${XLA_STEP:-1}"
 VERBOSE="${VERBOSE:-2}"
 
 SEEDS_CSV="${SEEDS:-42,100,2026}"
@@ -422,6 +424,37 @@ ARCH_WORK="${RESULTS_DIR}/testbench_architecture_runs"
 CONFIG_SNAPSHOT="${RESULTS_DIR}/effective_architecture_config.json"
 
 mkdir -p "${RESULTS_DIR}" "${ARCH_WORK}"
+
+ARCH_SOURCE="${SRC_ROOT}/neurolens/evaluation/ArchitectureTestbench.py"
+if grep -q ' + self\._mode_tag,' "${ARCH_SOURCE}"; then
+    sed -i 's/ + self\._mode_tag,/,/' "${ARCH_SOURCE}"
+fi
+
+if [[ -f "${ARCH_METRICS}" ]]; then
+    if [[ ! -d "${RESULTS_DIR}_backup" ]]; then
+        cp -r "${RESULTS_DIR}" "${RESULTS_DIR}_backup"
+    fi
+    for csv_file in "${ARCH_METRICS}" "${ARCH_EPOCHS}"; do
+        if [[ -f "${csv_file}" ]]; then
+            sed -i -E 's/\+mp\+xla,|\+mp,|\+xla,/,/g' "${csv_file}"
+        fi
+    done
+fi
+
+"${PYTHON_CMD[@]}" - "${ARCH_METRICS}" <<'PY_SAVED'
+import csv
+import os
+import sys
+
+path = sys.argv[1]
+rows = []
+if os.path.isfile(path):
+    with open(path, newline="", encoding="utf-8") as file:
+        rows = list(csv.DictReader(file))
+print(f"[SAVED] {len(rows)} finished run(s) in {path}")
+for row in rows:
+    print(f"[SAVED]   {row['stage']} :: {row['experiment_name']} (seed={row['seed']})")
+PY_SAVED
 
 if [[ ! -d "${TESTING_DIR}" ]]; then
     echo "[ERROR] Testing directory not found: ${TESTING_DIR}" >&2
@@ -470,6 +503,8 @@ AUDIT_HEAD_ACTIVATION="${HEAD_ACTIVATION}" \
 AUDIT_NO_CONV_BIAS="${NO_CONV_BIAS}" \
 AUDIT_VERIFY_TOP_K="${VERIFY_TOP_K}" \
 AUDIT_VERIFY_ALL="${VERIFY_ALL}" \
+AUDIT_MIXED_PRECISION="${MIXED_PRECISION}" \
+AUDIT_XLA_STEP="${XLA_STEP}" \
 "${PYTHON_CMD[@]}" - <<'PY_AUDIT'
 import inspect
 import json
@@ -527,6 +562,8 @@ try:
         "seeds",
         "num_workers",
         "resume",
+        "mixed_precision",
+        "xla",
         "verbose",
     ]
 
@@ -599,6 +636,8 @@ spec = {
     "weight_decay": float(os.environ["AUDIT_WEIGHT_DECAY"]),
     "dropout_rate": float(os.environ["AUDIT_DROPOUT"]),
     "ema_alpha": expected_ema,
+    "mixed_precision": os.environ["AUDIT_MIXED_PRECISION"] == "1",
+    "xla_step": os.environ["AUDIT_XLA_STEP"] == "1",
     "seeds": seeds,
     "testbench_interface": config_info,
     "audit_errors": errors,
@@ -696,6 +735,7 @@ echo "Activations   : conv=${EFF_CONV_ACT}, head=${EFF_HEAD_ACT} | Conv bias: $(
 echo "Preprocessing : denoise=${DENOISE}, norm=${INTENSITY_NORM}, contrast=${CONTRAST}, edge=${EDGE_FILTER}, feat=${FEATURE_CHANNELS}"
 echo "Epochs/Batch  : ${EPOCHS} / ${BATCH_SIZE} | Patience: ${PATIENCE} | Aug: ${AUG_COPIES} (${AUG_PRESET})"
 echo "Seeds         : ${SEEDS[*]}"
+echo "Speed         : mixed_precision=${MIXED_PRECISION}, xla_step=${XLA_STEP}"
 echo "Results Dir   : ${RESULTS_DIR}"
 echo "================================================================="
 
@@ -750,6 +790,8 @@ else
     ARCH_RAW_ARGS+=(--verify-top-k "${VERIFY_TOP_K}")
 fi
 [[ "${FRESH}" == "1" ]] && ARCH_RAW_ARGS+=(--fresh)
+[[ "${MIXED_PRECISION}" == "1" ]] && ARCH_RAW_ARGS+=(--mixed-precision)
+[[ "${XLA_STEP}" == "1" ]] && ARCH_RAW_ARGS+=(--xla)
 
 echo
 echo "[1/1] Running neurolens.evaluation.ArchitectureTestbench (${ARCH_TB})..."
