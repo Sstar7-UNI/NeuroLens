@@ -1,0 +1,23 @@
+{
+  "arch_kind": "modern",
+  "arch_name": "starnet_s1",
+  "arch_family": "StarCNN",
+  "arch_hash": "8685368d7bb0",
+  "input_width": 128,
+  "input_height": 128,
+  "in_channels": 1,
+  "num_classes": 4,
+  "class_names": [
+    "GLIOMA",
+    "MENINGIOMA",
+    "NO_TUMOR",
+    "PITUITARY"
+  ],
+  "normalization_mean": 0.32681161165237427,
+  "normalization_std": 0.19309063255786896,
+  "dropout_rate": 0.25,
+  "drop_path_rate": 0.1,
+  "random_seed": 100,
+  "epochs_trained": 56,
+  "parameter_count": 2684580
+}

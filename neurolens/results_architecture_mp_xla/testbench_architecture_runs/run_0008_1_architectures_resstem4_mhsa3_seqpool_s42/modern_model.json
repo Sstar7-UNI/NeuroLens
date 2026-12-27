@@ -1,0 +1,23 @@
+{
+  "arch_kind": "modern",
+  "arch_name": "resstem4_mhsa3_seqpool",
+  "arch_family": "HybridViT",
+  "arch_hash": "937723bea6c4",
+  "input_width": 128,
+  "input_height": 128,
+  "in_channels": 1,
+  "num_classes": 4,
+  "class_names": [
+    "GLIOMA",
+    "MENINGIOMA",
+    "NO_TUMOR",
+    "PITUITARY"
+  ],
+  "normalization_mean": 0.32647135853767395,
+  "normalization_std": 0.19286787509918213,
+  "dropout_rate": 0.25,
+  "drop_path_rate": 0.1,
+  "random_seed": 42,
+  "epochs_trained": 9,
+  "parameter_count": 1783493
+}

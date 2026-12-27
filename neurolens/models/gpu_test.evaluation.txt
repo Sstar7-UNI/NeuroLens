@@ -1,0 +1,9 @@
+Evaluation report
+
+Accuracy: 0.7944
+Empirical error: 0.2056
+Macro precision: 0.8018
+Macro sensitivity: 0.7944
+Macro F1: 0.7807
+
+Misclassified images: 329

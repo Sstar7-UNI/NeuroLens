@@ -1,0 +1,126 @@
+{
+  "dataset_mode": "all_data",
+  "train_per_class": 150,
+  "val_total": 1085,
+  "input_size": 128,
+  "aug_copies": 2,
+  "aug_preset": "mri_full",
+  "preprocessing": {
+    "crop_to_brain": true,
+    "n4_bias": true,
+    "foreground_zscore": true,
+    "denoise_method": "none",
+    "intensity_norm": "none",
+    "contrast_method": "none",
+    "edge_filter": "none",
+    "feature_channels": "none"
+  },
+  "conv_activation": "relu",
+  "head_activation": "relu",
+  "use_conv_bias": true,
+  "selected_architectures": "all",
+  "verify_all": false,
+  "verify_top_k": 4,
+  "batch_size": 64,
+  "epochs": 60,
+  "patience": 10,
+  "optimizer": "AdamW (implemented inside ArchitectureTestbench)",
+  "learning_rate": 0.001,
+  "weight_decay": 0.0001,
+  "dropout_rate": 0.25,
+  "ema_alpha": 0.4,
+  "mixed_precision": true,
+  "xla_step": true,
+  "seeds": [
+    42,
+    100,
+    2026
+  ],
+  "testbench_interface": {
+    "class": "neurolens.evaluation.ArchitectureTestbench.ArchitectureTestbench",
+    "constructor_parameters": [
+      "dataset_path",
+      "output_csv",
+      "epoch_csv",
+      "stats_csv",
+      "work_dir",
+      "train_per_class",
+      "val_total",
+      "all_data",
+      "input_size",
+      "aug_copies",
+      "aug_preset",
+      "crop_to_brain",
+      "n4_bias",
+      "denoise_method",
+      "intensity_norm",
+      "contrast_method",
+      "edge_filter",
+      "feature_channels",
+      "foreground_zscore",
+      "conv_activation",
+      "head_activation",
+      "use_conv_bias",
+      "architectures",
+      "epochs",
+      "batch_size",
+      "learning_rate",
+      "weight_decay",
+      "dropout_rate",
+      "drop_path_rate",
+      "patience",
+      "ema_alpha",
+      "verify_top_k",
+      "seeds",
+      "num_workers",
+      "resume",
+      "mixed_precision",
+      "xla",
+      "verbose"
+    ],
+    "ema_alpha_default": 0.4,
+    "available_presets": {
+      "arhitectura_initiala": {
+        "family": "Baseline",
+        "ref_param_count": 24004
+      },
+      "arhitectura_extinsa": {
+        "family": "Scaled",
+        "ref_param_count": 153524
+      },
+      "deep_1": {
+        "family": "Deep",
+        "ref_param_count": 662956
+      },
+      "deep_2": {
+        "family": "Deep",
+        "ref_param_count": 680244
+      },
+      "wide_1": {
+        "family": "Wide",
+        "ref_param_count": 580804
+      },
+      "wide_2": {
+        "family": "Wide",
+        "ref_param_count": 742084
+      },
+      "arhitectura_proprie": {
+        "family": "Custom",
+        "ref_param_count": 878204
+      },
+      "resstem4_mhsa3_seqpool": {
+        "family": "HybridViT",
+        "ref_param_count": 1783493
+      },
+      "convnext_v2_atto": {
+        "family": "ModernCNN",
+        "ref_param_count": 3387404
+      },
+      "starnet_s1": {
+        "family": "StarCNN",
+        "ref_param_count": 2684580
+      }
+    }
+  },
+  "audit_errors": []
+}

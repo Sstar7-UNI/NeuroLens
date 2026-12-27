@@ -1,0 +1,23 @@
+{
+  "arch_kind": "modern",
+  "arch_name": "convnext_v2_atto",
+  "arch_family": "ModernCNN",
+  "arch_hash": "ed7a65648b26",
+  "input_width": 128,
+  "input_height": 128,
+  "in_channels": 1,
+  "num_classes": 4,
+  "class_names": [
+    "GLIOMA",
+    "MENINGIOMA",
+    "NO_TUMOR",
+    "PITUITARY"
+  ],
+  "normalization_mean": 0.32647135853767395,
+  "normalization_std": 0.19286787509918213,
+  "dropout_rate": 0.25,
+  "drop_path_rate": 0.1,
+  "random_seed": 42,
+  "epochs_trained": 1,
+  "parameter_count": 3387404
+}

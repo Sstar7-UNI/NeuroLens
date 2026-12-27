@@ -6,7 +6,7 @@ from neurolens.controller.AugmentationConfig import AugmentationConfig
 from neurolens.controller.Learner import Learner
 from neurolens.controller.Runtime import Runtime
 from neurolens.controller.Tester import Tester
-from neurolens.controller.TrainingConfig import TrainingConfig
+from neurolens.controller import TrainingConfig
 from neurolens.data_management.DatasetManager import DatasetManager
 from neurolens.data_management.ImageValidator import ImageValidator
 from neurolens.data_management.TumorClass import TumorClass

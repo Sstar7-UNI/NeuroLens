@@ -12,7 +12,7 @@ from neurolens.data_management.SplitType import SplitType
 from neurolens.view.ImageAdapter import ImageAdapter
 from neurolens.controller.AugmentationConfig import AugmentationConfig
 from neurolens.data_management.TumorClass import TumorClass
-from neurolens.controller.TrainingConfig import TrainingConfig
+from neurolens.controller import TrainingConfig
 
 
 class ImageLabel(QLabel):

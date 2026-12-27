@@ -1,0 +1,5 @@
+config_name,arch_family,parameter_count,num_conv_layers,estimated_macs_m,n_seeds,test_f1_mean,test_f1_std,test_min_class_f1_mean,test_class_f1_spread_mean,delta_f1_vs_baseline,delta_f1_vs_max,ci95_low,ci95_high,paired_t_pval,wilcoxon_pval,test_mcc_mean,test_mcc_std,mean_train_time_s,mean_inf_ms_per_img
+arhitectura_initiala,Baseline,24004,3,40.108,3,0.814851,0.023671,0.720403,0.07981,0.0,-0.129275,0.0,0.0,1.0,1.0,0.760507,0.033575,129.81,0.1965
+deep_1,Deep,662956,8,470.68,3,0.844252,0.169134,0.772486,0.063358,0.029402,-0.099874,-0.332049,0.390852,0.759765,1.0,0.811315,0.198855,320.57,0.6004
+arhitectura_proprie,Custom,878204,9,392.824,3,0.933775,0.023653,0.879353,0.038471,0.118924,-0.010351,0.017358,0.220491,0.037214,0.25,0.916469,0.028336,356.33,0.4222
+starnet_s1,StarCNN,2684580,80,135.335,3,0.944126,0.003052,0.903062,0.032629,0.129275,0.0,0.077737,0.180813,0.008476,0.25,0.927934,0.003505,335.08,1.6241
