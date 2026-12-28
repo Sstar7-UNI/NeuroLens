@@ -1,0 +1,21 @@
+{
+  "inputWidth": 128,
+  "inputHeight": 128,
+  "classNames": [
+    "GLIOMA",
+    "MENINGIOMA",
+    "NO_TUMOR",
+    "PITUITARY"
+  ],
+  "filterCounts": [
+    16,
+    32,
+    64
+  ],
+  "normalizationMean": 0.33874812722206116,
+  "normalizationStd": 0.18397055566310883,
+  "randomSeed": 42,
+  "epochsTrained": 58,
+  "parameterCount": 23892,
+  "inChannels": 1
+}
