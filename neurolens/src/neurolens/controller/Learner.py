@@ -210,7 +210,7 @@ class Learner:
         trainDataset = trainDataset.apply(tf.data.experimental.assert_cardinality(stepsPerEpoch))
         print(f"[PERF] Dataset construction: {time.perf_counter() - datasetStart:.2f}s", flush=True)
 
-        validationDataset = self._preprocessor.buildDataset(validationSamples)
+        validationDataset = self._preprocessor.buildDataset(validationSamples,split="val")
         validationDataset = validationDataset.batch(cfg.batchSize).prefetch(tf.data.AUTOTUNE)
 
         t_compile = time.perf_counter()

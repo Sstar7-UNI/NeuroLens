@@ -3,6 +3,7 @@ import tensorflow as tf
 
 from neurolens.evaluation.ConfusionMatrix import ConfusionMatrix
 from neurolens.results.EvaluationReport import EvaluationReport
+from neurolens.data_management.SplitType import SplitType
 
 BATCH_SIZE = 64
 class Tester:
@@ -17,6 +18,12 @@ class Tester:
 
     def evaluate(self, split) -> EvaluationReport:
         samples = list(split.getTestSet())
+        if not samples:
+            raise ValueError("Test set cannot be empty.")
+
+        for record in samples:
+            if record.split != SplitType.TEST:
+                raise ValueError("Data leakage detected: {record.imagePath}!")
         if not samples:
             raise ValueError("Test split is empty.")
 
